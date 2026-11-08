@@ -8,6 +8,7 @@ A Windows application that combines multiple internet connections for faster agg
 - **Live Work-Stealing** — Segments sit in a shared queue and each link runs one worker that pulls the next segment, so faster links naturally finish more work; idle workers can steal the tail of a slow in-progress segment.
 - **SOCKS5 Proxy Load Balancer** — Local SOCKS5 proxy that distributes client connections across available NICs. Point browsers/apps at `127.0.0.1:1080` for balanced traffic.
 - **Live Interface Monitoring** — Real-time latency, packet loss (sliding window), and estimated throughput per interface.
+- **Connections You Leave Alone** — Every connection is ticked for downloads and can be unticked, from the Download tab or the Interfaces tab. An unticked connection is handed back to the rest of the PC — the film, the call, the game — while the download carries on over the ones still ticked.
 - **Per-Link Download Status** — The per-link table reports what each connection is doing now: `active`, `idle`, `stalled` (working, nothing moving), `unstable`, `down`, `done`. Bytes and speed are credited as they arrive, and drop to zero on their own when a link stops.
 - **Load-Aware Assignment** — The downloader self-balances through the segment queue; the proxy scores each link by measured throughput, latency, and current flow count.
 - **Automatic Failover** — Failed segments are retried and handed off to other links (with a bounded number of hand-offs so a task always terminates); a link that goes down parks its worker and is re-adopted mid-download when it comes back.
@@ -38,8 +39,8 @@ python main.py
 
 The GUI starts the health monitor and the load balancer automatically. The SOCKS5 proxy listens only when the operation mode asks for it — Settings → *SOCKS5 Proxy* or *Both* and then *Apply Settings* — on the port set there (default `127.0.0.1:1080`); the status line on the Settings tab always says whether it is listening. It has three tabs:
 
-- **📡 Interfaces** — per-interface table (state, latency, packet loss, throughput) with live throughput graphs, and an *Include* checkbox that takes an interface out of rotation.
-- **⬇ Download Accelerator** — URL input, save-path picker, download queue, progress, live speed/ETA, and a per-segment status table.
+- **📡 Interfaces** — per-interface table (state, latency, packet loss, throughput) with live throughput graphs, and an *Include* checkbox that takes an interface out of rotation. It is the same switch as the *Connections* row on the Download tab, whichever of the two you change.
+- **⬇ Download Accelerator** — URL input, save-path picker, a *Connections* row for choosing which connections a download may use, download queue, progress, live speed/ETA, and a per-segment status table.
 - **⚙ Settings** — operation mode (Download Accelerator / SOCKS5 Proxy / Both), proxy port with a *Restart Proxy* button, retries per segment, segment size (1–256 MB, default 96), ping interval, and throughput probe interval. *Apply Settings* applies the mode and port immediately and remembers the values, so the next session starts with them.
 
 Anything the GUI does unexpectedly is written to `%LOCALAPPDATA%\LinkFusion\linkfusion.log` (rotating, 1 MB × 3) — the windowed build has no console, so that file is where a download's retries and any internal error end up. The same folder holds `queue.json` (the download list) and `settings.json`.
@@ -66,6 +67,21 @@ Closing the program does not lose a download. The list is written to `%LOCALAPPD
 Saved progress is reused only when the server still answers for the same URL with the same size and the same validator (`ETag`, or `Last-Modified`). If the file was replaced upstream, the download starts over and says why in the status bar — splicing yesterday's bytes into a new version gives a file of the right size and the wrong contents. A `.part` left behind with no `.state` record is not trusted either: which parts of it are intact is unknown, so it is downloaded again.
 
 The same record is written for `--cli download`, so re-running the same command after a Ctrl+C continues from the same place.
+
+### Keeping One Connection Free
+
+A download takes every connection it is allowed to use, which is exactly the wrong thing to do while something else on the PC is trying to stream. Under the queue buttons, the Download Accelerator tab lists every connection with a tick box:
+
+- **Untick a connection** to take it out of the downloads. It keeps carrying everything else on the PC, and the line under the boxes says what is left: `Used for downloads: Ethernet 2 · left free: Wi-Fi 2`.
+- **Tick it again** to hand it back. A download that is already running picks it up again within a second, with nothing to restart.
+- Both tabs are one switch: the **Include** checkbox on 📡 Interfaces and the box on the Download tab read and write the same state, so they cannot end up disagreeing.
+- The change takes effect between segments. The bytes already being fetched on that connection are finished first — up to one segment of bandwidth (96 MB by default) is still spent there — then that worker stops. Nothing is lost or fetched twice: the download carries on over what is ticked.
+- The last connection carrying the download cannot be unticked while it is running, because a download with nothing to bind to fails outright; pause or finish it first. With nothing ticked at all, **Start** says so instead of starting a download that cannot work.
+- Unticking a connection also takes it out of the SOCKS5 proxy's rotation — one switch meaning "this connection is not the downloader's".
+- The choice lasts for the session. Opening the program again has every connection back in the pool.
+- `--cli download` uses every connection it finds: the ticks are a GUI choice.
+
+One thing worth checking before blaming the download: the program binds *its own* sockets to the ticked adapters, but a browser's traffic goes wherever the Windows route table sends it. Unticking an interface protects the film only if the film is really coming over that interface.
 
 ### Command line
 
@@ -169,14 +185,18 @@ python tests\test_resilience.py
 # per download (two links must not wedge each other), resuming a stopped
 # download (bytes already on disk must not be fetched a second time and the
 # finished file must still match, byte for byte), a download paused, closed
-# and reopened through the real panel, and Add to queue -> Start
+# and reopened through the real panel, a connection unticked mid-download
+# (it must take no further segment, and must be put back to work when ticked
+# again), and Add to queue -> Start
 # driven through the real panel (no internet needed)
 python tests\test_download_e2e.py
 
 # GUI, offscreen (no display, no bound ports): stale interface rows,
 # queue mutation, operation-mode/port handling, shutdown, the slot guard
 # that keeps a widget bug from taking the process down, the download list
-# and settings as a later session reads them, and every button clicked
+# and settings as a later session reads them, the connection ticks on both
+# tabs (one setting, and the last live connection not released mid-download),
+# and every button clicked
 # through its real signal so a mis-wired handler cannot hide. Dialogs are
 # answered by the test: an unstubbed modal blocks forever offscreen
 $env:QT_QPA_PLATFORM='offscreen'; python tests\test_gui_smoke.py
@@ -205,6 +225,13 @@ There are also two in-process GUI smoke scripts for the download queue (`tests\s
 4. A segment is skipped when one recorded range covers it in full — never on "the totals add up", because a seam between two ranges is a hole. Progress is tracked as ranges, not segment numbers, so changing the segment size does not invalidate a part-finished download
 5. Bytes already on disk are credited to progress at once and left out of the reported speed, so a resumed download shows the rate it is really fetching at
 
+### Keeping a Connection Out of a Download
+1. Unticking a connection sets `user_disabled` on its link, which is what `is_usable` reports and therefore what both the downloader and the proxy choose links from
+2. A worker re-reads its own link at the top of every loop, so a released connection finishes the segment in flight and then stops rather than pulling another
+3. A release is logged as *released for other apps, stopping* rather than as a link failure, and no reconnect patience is spent waiting for it to come back
+4. Ticking it again needs nothing: the mid-download adoption check hands a worker to any usable link that does not have a live one, within half a second
+5. The last connection actually carrying traffic cannot be released while a download runs — one live link is the difference between a slower download and a failed one
+
 ### SOCKS5 Proxy Balancing
 1. Proxy listens on `127.0.0.1:1080`
 2. Client connects, SOCKS5 handshake performed
@@ -220,6 +247,8 @@ There are also two in-process GUI smoke scripts for the download queue (`tests\s
 - **Resume survives closing the app, a crash, and a reboot — not a power cut in a five-second window.** Progress ranges are flushed every 5 s, on pause, and on close, and both saved files are written atomically, so an interrupted write cannot corrupt them. What is not covered is the gap between a range being recorded and the operating system having written those bytes to the disk: only a hard power loss (or a pulled disk) shortly after a flush can leave a range claimed but not really there. Closing the app, a crash and a normal shutdown all leave the OS cache intact, which is what a resumed download reads.
 - **A partial file is only resumable where it was left.** The progress record is a `<name>.linkfusion.state` file next to the `<name>.linkfusion.part` it describes; renaming or moving one without the other means the download starts over.
 - **Multiple NICs need per-link routing.** Binding a socket to an adapter's source IP does not change the routing decision; each link needs its own default gateway/policy-route setup, otherwise sockets bound to that adapter cannot reach the internet and their segments simply fail over to the links that can.
+- **Which connection other programs use is still Windows' decision.** The connection ticks decide what the downloader and the proxy bind to, nothing else. If the video is not actually coming over the interface that was unticked — the route table decides that, not this program — freeing it will not stop the buffering.
+- **Releasing a connection frees it between segments.** Whatever is in flight on it is fetched to the end first, so up to one segment (96 MB by default) can still be spent there after the untick. Ticking it back needs no restart; the ticks themselves are not remembered between sessions.
 - **Proxy connections on a dead link are not migrated.** When a link drops, new connections are assigned elsewhere, but an already-established TCP socket stays where it was — the application must reconnect.
 - **`dist\` is generated output, not source.** Rebuild after code changes with `pyinstaller linkfusion.spec`, which produces `dist\LinkFusion\LinkFusion.exe`. An exe built from an older tree keeps behaving like the older code, so check the timestamp before testing a fix.
 
