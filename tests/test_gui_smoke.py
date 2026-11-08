@@ -263,6 +263,19 @@ def make_link(name, ip="10.0.0.1", state=LinkState.UP):
     return LinkStatus(name=name, ip_address=ip, state=state)
 
 
+def chunk_row(table, name):
+    """One connection's row in the Download Chunks table.
+
+    Column 0 is the include box, so the cells start at the name: [0] the
+    connection, [4] its speed, [5] its status.
+    """
+    for i in range(table.rowCount()):
+        item = table.item(i, 1)
+        if item is not None and item.text() == name:
+            return [table.item(i, col).text() for col in range(1, 7)]
+    raise AssertionError(f"no row for {name}")
+
+
 # --------------------------------------------------------------------- tests
 
 class SafeSlotTest(unittest.TestCase):
@@ -528,8 +541,13 @@ class LinkStatusTableTest(unittest.TestCase):
         """specs: ("L1", LinkState.UP) as the health monitor currently sees them."""
         links = {name: LinkStatus(name=name, ip_address=f"10.0.0.{i + 1}", state=state)
                  for i, (name, state) in enumerate(specs)}
+        calls = []
+        self.health_links = links
+        self.disabled_calls = calls
         self.downloader.health_monitor = types.SimpleNamespace(
-            get_links=lambda: dict(links))
+            get_links=lambda: dict(links),
+            disabled_calls=calls,
+            set_link_disabled=lambda name, disabled: calls.append((name, disabled)))
 
     def _task(self, *specs):
         """specs: name -> (worker state, seconds since its last byte)."""
@@ -550,11 +568,10 @@ class LinkStatusTableTest(unittest.TestCase):
         return task
 
     def _row(self, name):
-        table = self.panel.chunk_table
-        for i in range(table.rowCount()):
-            if table.item(i, 0).text() == name:
-                return [table.item(i, col).text() for col in range(6)]
-        self.fail(f"no row for {name}")
+        return chunk_row(self.panel.chunk_table, name)
+
+    def _box(self, name):
+        return self.panel._link_boxes[name]
 
     def test_a_link_that_went_down_stops_reading_active(self):
         self._links(("L1", LinkState.UP), ("L2", LinkState.DOWN))
@@ -619,6 +636,45 @@ class LinkStatusTableTest(unittest.TestCase):
 
         self.assertEqual(self._row("L1")[5], "active")
 
+    def test_every_connection_has_a_row_before_anything_downloads(self):
+        # The box that keeps a connection off a download has to be reachable
+        # before the download starts, not only after that link has been used.
+        self._links(("L1", LinkState.UP), ("L2", LinkState.UP))
+
+        self.panel._update_chunk_table(None)
+
+        self.assertEqual(["L1", "L2"], sorted(self.panel._chunk_rows))
+        self.assertEqual("idle", self._row("L1")[5])
+        self.assertEqual("—", self._row("L1")[3],
+                         "it has no share of a file it never touched")
+        self.assertTrue(all(box.isChecked()
+                            for box in self.panel._link_boxes.values()))
+
+    def test_the_box_in_front_of_the_name_is_the_include_switch(self):
+        self._links(("L1", LinkState.UP), ("L2", LinkState.UP))
+        self.panel._update_chunk_table(None)
+        box = self.panel.chunk_table.cellWidget(
+            self.panel._chunk_rows.index("L2"), 0)
+
+        self.assertIs(self._box("L2"), box, "the box is not in the row it belongs to")
+        box.setChecked(False)
+        self.assertEqual([("L2", True)], self.disabled_calls)
+
+    def test_a_connection_kept_for_something_else_reads_free(self):
+        # Not idle, not broken, not failed: kept for the rest of the PC. A row
+        # saying anything else sends the user looking for a fault of their own
+        # as if it were one the program made.
+        self._links(("L1", LinkState.UP), ("L2", LinkState.UP))
+        self.health_links["L2"].user_disabled = True
+        task = self._task(("L1", ("downloading", 0.0)), ("L2", ("stopped", 0.0)))
+
+        self.panel._update_chunk_table(task)
+
+        self.assertEqual("active", self._row("L1")[5])
+        row = self._row("L2")
+        self.assertEqual("free", row[5])
+        self.assertEqual("8.0 MB", row[2], "what it fetched before is still shown")
+
 
 class QueueWorkerTest(unittest.TestCase):
     """The worker thread must always end, whatever an item throws."""
@@ -674,19 +730,21 @@ class ConnectionChoiceTest(unittest.TestCase):
     def _box(self, name):
         return self.panel._link_boxes[name]
 
+    def _row(self, name):
+        return chunk_row(self.panel.chunk_table, name)
+
     def test_every_connection_offers_itself_ticked(self):
         self.assertEqual(["Ethernet 2", "Wi-Fi 2"], sorted(self.panel._link_boxes))
         self.assertTrue(all(box.isChecked()
                             for box in self.panel._link_boxes.values()))
-        self.assertEqual("Used for downloads: Ethernet 2, Wi-Fi 2",
-                         self.panel.links_summary.text())
+        self.assertEqual("idle", self._row("Wi-Fi 2")[5])
 
     def test_unticking_hands_the_connection_back(self):
         self._box("Wi-Fi 2").setChecked(False)
         self.assertEqual([("Wi-Fi 2", True)], self.monitor.disabled_calls)
         self.assertTrue(self.monitor.links["Wi-Fi 2"].user_disabled)
-        self.assertEqual("Used for downloads: Ethernet 2  ·  left free: Wi-Fi 2",
-                         self.panel.links_summary.text())
+        self.assertEqual("free", self._row("Wi-Fi 2")[5])
+        self.assertEqual("idle", self._row("Ethernet 2")[5])
 
     def test_the_tick_follows_a_change_made_on_the_other_tab(self):
         # The Interfaces tab released it. This tab has to agree with the monitor
@@ -708,11 +766,10 @@ class ConnectionChoiceTest(unittest.TestCase):
 
     def test_a_connection_can_be_released_while_a_download_runs(self):
         self.panel._set_controls(True)
-        self.assertIn("Download is using: Ethernet 2, Wi-Fi 2",
-                      self.panel.links_summary.text())
         self._box("Wi-Fi 2").setChecked(False)
         self.assertFalse(self._box("Wi-Fi 2").isChecked())
         self.assertEqual([("Wi-Fi 2", True)], self.monitor.disabled_calls)
+        self.assertEqual("free", self._row("Wi-Fi 2")[5])
 
     def test_the_last_connection_stays_while_a_download_runs(self):
         del self.monitor.links["Wi-Fi 2"]
@@ -738,8 +795,8 @@ class ConnectionChoiceTest(unittest.TestCase):
         self._box("Wi-Fi 2").setChecked(False)
         self._box("Ethernet 2").setChecked(False)
         self.assertEqual(2, len(self.monitor.disabled_calls))
-        self.assertEqual("No connections are ticked — a download cannot start",
-                         self.panel.links_summary.text())
+        self.assertEqual("free", self._row("Wi-Fi 2")[5])
+        self.assertEqual("free", self._row("Ethernet 2")[5])
 
     def test_start_refuses_when_nothing_is_ticked(self):
         for link in self.monitor.links.values():

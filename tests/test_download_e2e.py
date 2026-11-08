@@ -637,11 +637,12 @@ class GuiQueueTest(unittest.TestCase):
         self.assertIn("Download Complete", shown)
 
     def _row_status(self, name):
+        """Status cell of one connection's row; the name sits behind its box."""
         table = self.panel.chunk_table
         for i in range(table.rowCount()):
-            item = table.item(i, 0)
+            item = table.item(i, 1)
             if item and item.text() == name:
-                return table.item(i, 5).text()
+                return table.item(i, 6).text()
         return None
 
     def test_a_link_that_drops_mid_download_stops_reading_active(self):

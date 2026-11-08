@@ -570,7 +570,10 @@ class DownloadPanel(QWidget):
         # Which connections a download may bind to. Same source of truth as the
         # Interfaces tab, so the two tabs cannot drift apart.
         self._health_monitor = health_monitor
+        # The include box of each connection row, and the connection each row
+        # currently stands for. Both are only ever rewritten from the monitor.
         self._link_boxes: Dict[str, QCheckBox] = {}
+        self._chunk_rows: List[str] = []
         self.current_task: Optional[DownloadTask] = None
         self.throughput_graph = ThroughputGraph()
         self.throughput_graph.label = "Combined Throughput (MB/s)"
@@ -695,23 +698,6 @@ class DownloadPanel(QWidget):
         controls_layout.addStretch()
         layout.addLayout(controls_layout)
         
-        # Which connections a download may bind to. The Interfaces tab carries
-        # the same switches; this copy sits where Start is pressed, which is the
-        # moment the choice actually matters.
-        self.links_group = QGroupBox("Connections")
-        self.links_group.setToolTip(
-            "Tick the connections a download may use. Untick one to keep it "
-            "free for video, calls and everything else on this PC.")
-        links_vbox = QVBoxLayout()
-        self.links_row = QHBoxLayout()
-        self.links_row.addStretch()
-        links_vbox.addLayout(self.links_row)
-        self.links_summary = QLabel("")
-        self.links_summary.setStyleSheet("color: gray;")
-        links_vbox.addWidget(self.links_summary)
-        self.links_group.setLayout(links_vbox)
-        layout.addWidget(self.links_group)
-        
         # Throughput graph
         graph_group = QGroupBox("Live Throughput")
         graph_layout = QVBoxLayout()
@@ -761,15 +747,29 @@ class DownloadPanel(QWidget):
         queue_group.setLayout(queue_layout)
         layout.addWidget(queue_group)
         
-        # Chunk details
+        # Chunk details. One row per connection, with the switch that keeps it
+        # for the downloads or hands it back to the rest of the PC: this table
+        # is where a person looks when a download is slow or a video is
+        # buffering, so the tick belongs in it, not in a group of its own.
         chunk_group = QGroupBox("Download Chunks")
+        chunk_group.setToolTip(
+            "Tick a connection to let downloads use it. Untick one to keep it "
+            "free for video, calls and everything else on this PC.")
         chunk_layout = QVBoxLayout()
         self.chunk_table = QTableWidget()
-        self.chunk_table.setColumnCount(6)
+        self.chunk_table.setColumnCount(7)
+        # Short headings: with the box taking a column of its own, the table has
+        # to keep fitting across the window instead of turning into a sideways
+        # scroll, which is the last thing a status table should do.
         self.chunk_table.setHorizontalHeaderLabels([
-            "Link", "Segments Done", "Total Downloaded", "% of File", "Current Speed", "Status"
+            "Use", "Link", "Segments", "Downloaded", "% of File",
+            "Speed", "Status"
         ])
+        self.chunk_table.verticalHeader().setVisible(False)
         self.chunk_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.chunk_table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Fixed)
+        self.chunk_table.setColumnWidth(0, 44)
         chunk_layout.addWidget(self.chunk_table)
         chunk_group.setLayout(chunk_layout)
         layout.addWidget(chunk_group)
@@ -796,21 +796,16 @@ class DownloadPanel(QWidget):
         
         # The Interfaces tab has the same switches. The health monitor holds the
         # only copy of that state, so this panel draws from it rather than
-        # keeping a list of its own that could disagree.
-        if self._health_monitor is not None:
-            self._links_snapshot.connect(self._refresh_connections)
+        # keeping a list of its own that could disagree. It is also what keeps
+        # the connection rows there when no download has run yet.
+        monitor = self._monitor()
+        if monitor is not None:
+            self._links_snapshot.connect(self._refresh_link_rows)
             try:
-                self._health_monitor.on_update(
-                    lambda links: self._links_snapshot.emit(dict(links)))
+                monitor.on_update(lambda links: self._links_snapshot.emit(dict(links)))
             except Exception:
                 logger.exception("Could not subscribe to interface updates")
-        try:
-            initial = (self._health_monitor.get_links()
-                       if self._health_monitor else {})
-        except Exception:
-            logger.exception("Could not read the interface list")
-            initial = {}
-        self._refresh_connections(initial)
+        self._refresh_link_rows()
     
     def _derive_filename_from_url(self, url: str) -> str:
         """Derive a filename from a URL (same logic as cli.py's cmd_download)."""
@@ -901,9 +896,9 @@ class DownloadPanel(QWidget):
         self.start_btn.setEnabled(not active)
         self.pause_btn.setEnabled(active)
         self.cancel_btn.setEnabled(active)
-        # The line under the ticks changes wording once a download owns the
-        # connections, and the guard on unticking switches on with it.
-        self._refresh_connections_view()
+        # The guard on releasing the last live connection switches on with the
+        # queue, so the rows are redrawn to match.
+        self._refresh_link_rows()
     
     def _snapshot_items(self) -> List[QueueItem]:
         """A stable copy of the queue, safe to use while the worker runs."""
@@ -925,78 +920,62 @@ class DownloadPanel(QWidget):
         """True while the queue worker owns the downloads, paused included."""
         return self._queue_running
 
-    def _refresh_connections_view(self):
-        """Redraw the ticks and the line under them from the monitor, now."""
-        if self._health_monitor is None:
-            return
-        try:
-            self._refresh_connections(self._health_monitor.get_links())
-        except Exception:
-            logger.exception("Could not read the interface list")
+    def _refresh_link_rows(self, links=None):
+        """Redraw the connection rows now: a monitor cycle, or one click.
 
-    def _refresh_connections(self, links: Dict[str, LinkStatus]):
-        """Draw the connection ticks from what the monitor reports.
-
-        Widgets come and go only when the adapters do; the ticks follow every
-        monitor cycle with signals blocked, so a refresh can never be mistaken
-        for a click and write the state back over the other tab's change.
+        ``links`` is the monitor's snapshot, ignored: the table reads the
+        monitor itself so a row cannot be drawn from a copy that is a cycle
+        behind. The signal exists only to bring the monitor's thread here.
         """
-        if self._health_monitor is None:
-            self.links_group.setVisible(False)
+        self._update_chunk_table(self.current_task)
+
+    def _sync_link_rows(self, names: List[str]):
+        """One row and one include box per connection, in name order.
+
+        The boxes are rebuilt only when the set of connections changes: a box
+        redrawn under the mouse eats the click, and a table rebuilt on every
+        monitor cycle would be one long flicker. Row order is the name order,
+        so a rebuild is the only thing that can move a row.
+        """
+        if names == self._chunk_rows:
             return
-
-        for name in [n for n in self._link_boxes if n not in links]:
-            box = self._link_boxes.pop(name)
-            self.links_row.removeWidget(box)
+        for box in self._link_boxes.values():
+            # Out of the view before the rows go: a widget still in a row that
+            # is about to be deleted would take the Python wrapper with it.
+            box.setParent(None)
             box.deleteLater()
+        self._link_boxes = {}
+        self.chunk_table.setRowCount(len(names))
+        self._chunk_rows = list(names)
 
-        for name in sorted(links):
-            link = links[name]
-            box = self._link_boxes.get(name)
-            if box is None:
-                box = QCheckBox(name)
-                box.stateChanged.connect(
-                    lambda state, ln=name: self._on_connection_toggle(ln, state))
-                self._link_boxes[name] = box
-                self.links_row.insertWidget(self.links_row.count() - 1, box)
+    def _link_box(self, row: int, link: Optional[LinkStatus], name: str) -> QCheckBox:
+        """The box in front of a connection's name, set to what the monitor says.
+
+        Setting it has its signals blocked: a row being refreshed must not read
+        as a tick, or every monitor cycle would write the state back and undo
+        whatever the other tab just changed.
+        """
+        box = self._link_boxes.get(name)
+        if box is None:
+            box = QCheckBox()
+            box.setAccessibleName(f"Use {name} for downloads")
+            box.stateChanged.connect(
+                lambda state, ln=name: self._on_connection_toggle(ln, state))
+            self._link_boxes[name] = box
+            self.chunk_table.setCellWidget(row, 0, box)
+        if link is not None:
             where = f" ({link.ip_address})" if link.ip_address else ""
             box.setToolTip(f"Let downloads use {name}{where}. "
                            f"Untick to keep it free for other apps.")
             box.blockSignals(True)
             box.setChecked(not link.user_disabled)
             box.blockSignals(False)
-
-        self._update_links_summary(links)
-
-    def _update_links_summary(self, links: Dict[str, LinkStatus]):
-        """One line saying what the download may use, in the plain words a
-        person watching a buffering video would want."""
-        if not links:
-            self.links_summary.setText("No network interfaces found")
-            return
-
-        taken = [l for l in links.values() if not l.user_disabled]
-        free = [l for l in links.values() if l.user_disabled]
-        if not taken:
-            self.links_summary.setText(
-                "No connections are ticked — a download cannot start")
-            return
-
-        def label(link):
-            # A ticked link that is not answering cannot carry anything. Saying
-            # so beats promising bandwidth that is not there.
-            return link.name if link.state == LinkState.UP else f"{link.name} (down)"
-
-        head = "Download is using: " if self._queue_running else "Used for downloads: "
-        line = head + ", ".join(label(l) for l in sorted(taken, key=lambda l: l.name))
-        if free:
-            line += "  ·  left free: " + ", ".join(sorted(l.name for l in free))
-        self.links_summary.setText(line)
+        return box
 
     @safe_slot
     def _on_connection_toggle(self, link_name: str, state: int):
         """Hand one connection to the downloads, or back to the rest of the PC."""
-        monitor = self._health_monitor
+        monitor = self._monitor()
         if monitor is None:
             return
 
@@ -1012,17 +991,24 @@ class DownloadPanel(QWidget):
             if block:
                 self._show_status(f"Cannot release {link_name} while a download "
                                   f"is running — {block}", msecs=10000)
-                self._refresh_connections(links)   # puts the tick back
+                # The monitor still says the connection is included, and the row
+                # is drawn from that, so this is the tick going back on.
+                self._refresh_link_rows()
                 return
 
         monitor.set_link_disabled(link_name, not include)
-        try:
-            links = monitor.get_links()
-        except Exception:
-            logger.exception("Could not read the interface list")
-        # Say it now rather than whenever the monitor next reports: the click
-        # and the confirmation should not be a couple of seconds apart.
-        self._update_links_summary(links)
+        # The row says "free" now rather than whenever the monitor next reports:
+        # the click and the confirmation should not be a couple of seconds apart.
+        self._refresh_link_rows()
+
+    def _monitor(self):
+        """The health monitor behind the connection switches, if there is one.
+
+        MainWindow hands this panel the same monitor it handed the downloader,
+        so reading one and writing the other would only work by accident: the
+        rows would be drawn from one object and the click sent to another.
+        """
+        return self._health_monitor or getattr(self.downloader, 'health_monitor', None)
 
     def _no_connection_checked(self) -> bool:
         """True when every interface found has been unticked by hand.
@@ -1030,7 +1016,7 @@ class DownloadPanel(QWidget):
         Only the hand-written part counts here: with nothing ticked the engine
         fails a task the moment it starts, which reads like a broken program.
         """
-        monitor = self._health_monitor
+        monitor = self._monitor()
         if monitor is None:
             return False
         try:
@@ -1050,8 +1036,9 @@ class DownloadPanel(QWidget):
             # The engine would fail the task with "no usable network
             # interfaces", which reads like a broken program rather than a
             # setting that was left switched off.
-            self._show_status("Every connection is unticked under Connections — "
-                              "tick at least one to start", msecs=10000)
+            self._show_status("Every connection is unticked in the Download "
+                              "Chunks list — tick at least one to start",
+                              msecs=10000)
             return
         
         # Convenience: nothing queued but a full input -> add it first
@@ -1485,7 +1472,9 @@ class DownloadPanel(QWidget):
         self.progress_bar.setValue(0)
         self.pause_btn.setText("Pause")
         self.throughput_graph.clear()
-        self.chunk_table.setRowCount(0)
+        # The connection rows stay: they describe the PC's adapters, not this
+        # file. Their numbers fall back to empty with the new task's own stats.
+        self._refresh_link_rows()
         # Otherwise the previous file's speed, ETA and size stay on screen
         # while this one is still doing its HEAD request.
         self.speed_label.setText("Speed: --")
@@ -1618,8 +1607,15 @@ class DownloadPanel(QWidget):
         self._set_controls(False)
         QMessageBox.critical(self, "Download Failed", error)
     
-    def _update_chunk_table(self, task: DownloadTask):
-        """Show per-link aggregate stats instead of individual segments.
+    def _update_chunk_table(self, task: Optional[DownloadTask] = None):
+        """One row per connection: its include box, and what it is doing now.
+
+        The rows come from the health monitor rather than from the download, and
+        that is the point: a connection that has not taken a chunk yet still
+        needs a row, or the box that would put it back into the pool would only
+        appear after it had already been left out. What this download fetched
+        over each link fills in the numbers; a connection it never used shows
+        dashes.
 
         The status column has to be about now, not about the start of the
         download: a link that went away two minutes ago is not active just
@@ -1627,76 +1623,81 @@ class DownloadPanel(QWidget):
         download's worker published about itself, and what the health monitor
         currently thinks of that adapter. Speed only shows on a row that can
         still be moving: it falls to zero once nothing has arrived for
-        LINK_STALL_SECONDS, and stays at zero on a link that is down, parked
-        or finished.
+        LINK_STALL_SECONDS, and stays at zero on a link that is down, parked,
+        finished or kept for something else.
         """
-        link_stats = getattr(task, '_link_stats', {})
-        if not link_stats:
-            return
-
-        monitor = getattr(self.downloader, 'health_monitor', None)
+        monitor = self._monitor()
         try:
             health = monitor.get_links() if monitor else {}
         except Exception as e:
             logger.warning(f"Could not read link health for the table: {e}")
             health = {}
 
+        link_stats = getattr(task, '_link_stats', {}) if task else {}
+        names = sorted(set(health) | set(link_stats), key=lambda n: n.lower())
+        self._sync_link_rows(names)
+
         now = time.time()
         total_bytes = sum(s["bytes_downloaded"] for s in link_stats.values())
 
-        # Build per-link rows
-        rows = []
-        for name, stats in link_stats.items():
-            segs = stats["segments_completed"]
-            mb = stats["bytes_downloaded"] / 1024 / 1024
-            pct = (stats["bytes_downloaded"] / total_bytes * 100) if total_bytes else 0
-
-            moved_at = stats.get("last_byte_ts") or 0.0
-            stalled = 0.0 < moved_at < now - LINK_STALL_SECONDS
-
+        for i, name in enumerate(names):
             link = health.get(name)
-            state = stats.get("state", LINK_DOWNLOADING)
-            if link is not None and link.state is LinkState.DOWN:
-                # Gone at the adapter level, whatever this download last saw.
-                status = "down"
+            stats = link_stats.get(name)
+            self._link_box(i, link, name)
+
+            if link is not None and link.user_disabled:
+                # Not idle and not broken: kept for the rest of the PC. The
+                # difference matters when the question is why a download is slow.
+                status = "free"
+            elif link is not None and link.state is LinkState.DOWN:
+                status = "down"          # gone at the adapter level
             elif link is not None and link.state is LinkState.DEGRADED:
                 status = "unstable"
-            elif state == LINK_PARKED:
-                status = "down"       # this download gave up on it
-            elif state == LINK_DONE:
-                status = "done"
-            elif state == LINK_STOPPED:
-                status = "stopped"
-            elif any(c.link_name == name and c.is_failed for c in task.chunks):
-                status = "failed"
-            elif state == LINK_IDLE:
-                # Up and ready; the queue just has nothing for it right now.
+            elif stats is None:
+                # Up and ticked; this download simply has not used it.
                 status = "idle"
-            elif stalled:
-                status = "stalled"    # says it is working, has moved nothing
-            elif state == LINK_DOWNLOADING:
-                status = "active"
             else:
-                status = "idle"
+                state = stats.get("state", LINK_DOWNLOADING)
+                moved_at = stats.get("last_byte_ts") or 0.0
+                stalled = 0.0 < moved_at < now - LINK_STALL_SECONDS
+                if state == LINK_PARKED:
+                    status = "down"       # this download gave up on it
+                elif state == LINK_DONE:
+                    status = "done"
+                elif state == LINK_STOPPED:
+                    status = "stopped"
+                elif any(c.link_name == name and c.is_failed for c in task.chunks):
+                    status = "failed"
+                elif state == LINK_IDLE:
+                    # Up and ready; the queue just has nothing for it right now.
+                    status = "idle"
+                elif stalled:
+                    status = "stalled"    # says it is working, has moved nothing
+                elif state == LINK_DOWNLOADING:
+                    status = "active"
+                else:
+                    status = "idle"
 
-            # A speed is only worth showing on a row that can still be moving
-            # bytes. Nothing makes a table read like a snapshot more surely
-            # than a connection that went away five seconds ago still reporting
-            # megabytes a second.
-            moving = status in ("active", "unstable")
-            speed = (stats["current_speed"] / 1024 / 1024) if moving else 0.0
+            if stats is None:
+                segs, mb_txt, pct_txt, speed_txt = "0", "0.0 MB", "—", "—"
+            else:
+                got = stats["bytes_downloaded"]
+                segs = str(stats["segments_completed"])
+                mb_txt = f"{got / 1024 / 1024:.1f} MB"
+                pct_txt = f"{(got / total_bytes * 100) if total_bytes else 0:.1f}%"
+                # A speed is only worth showing on a row that can still be
+                # moving bytes. Nothing makes a table read like a snapshot more
+                # surely than a connection that went away five seconds ago still
+                # reporting megabytes a second.
+                moving = status in ("active", "unstable")
+                speed_txt = (f"{stats['current_speed'] / 1024 / 1024:.1f} MB/s"
+                             if moving else "0.0 MB/s")
 
-            rows.append((name, segs, mb, pct, speed, status))
-
-        if self.chunk_table.rowCount() != len(rows):
-            self.chunk_table.setRowCount(len(rows))
-
-        for i, (name, segs, mb, pct, speed, status) in enumerate(rows):
-            self.chunk_table.setItem(i, 0, QTableWidgetItem(name))
-            self.chunk_table.setItem(i, 1, QTableWidgetItem(str(segs)))
-            self.chunk_table.setItem(i, 2, QTableWidgetItem(f"{mb:.1f} MB"))
-            self.chunk_table.setItem(i, 3, QTableWidgetItem(f"{pct:.1f}%"))
-            self.chunk_table.setItem(i, 4, QTableWidgetItem(f"{speed:.1f} MB/s"))
+            self.chunk_table.setItem(i, 1, QTableWidgetItem(name))
+            self.chunk_table.setItem(i, 2, QTableWidgetItem(segs))
+            self.chunk_table.setItem(i, 3, QTableWidgetItem(mb_txt))
+            self.chunk_table.setItem(i, 4, QTableWidgetItem(pct_txt))
+            self.chunk_table.setItem(i, 5, QTableWidgetItem(speed_txt))
 
             status_item = QTableWidgetItem(status)
             if status == "active":
@@ -1707,7 +1708,9 @@ class DownloadPanel(QWidget):
                 status_item.setForeground(QColor(255, 152, 0))
             elif status == "done":
                 status_item.setForeground(QColor(120, 144, 156))
-            self.chunk_table.setItem(i, 5, status_item)
+            elif status == "free":
+                status_item.setForeground(QColor(158, 158, 158))
+            self.chunk_table.setItem(i, 6, status_item)
 
 
 class MainWindow(QMainWindow):
@@ -1826,7 +1829,8 @@ class MainWindow(QMainWindow):
         
         proxy_help = QLabel(
             "Configure browsers/apps to use SOCKS5 proxy at 127.0.0.1:<port>."
-            " Connections will be balanced across available interfaces."
+            " Connections will be balanced across available interfaces, except"
+            " the ones unticked under Download Chunks."
         )
         proxy_help.setWordWrap(True)
         proxy_help.setStyleSheet("color: gray;")
