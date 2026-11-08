@@ -804,6 +804,15 @@ class ParallelDownloader:
 
             # Wait if our link is down (only meaningful with a health monitor)
             if self.health_monitor and not self._link_is_usable(task, link_name):
+                if self._link_released_by_user(link_name):
+                    # Left the pool on purpose, to keep the bandwidth for
+                    # something else. Parking would wait 120 s for a reconnect
+                    # that is not coming, and say the link had failed. Ticking
+                    # it again re-adopts this worker within a poll interval.
+                    logger.info(f"Worker {link_name}: released for other apps, "
+                                f"stopping")
+                    self._set_link_state(task, link_name, LINK_STOPPED)
+                    return
                 logger.warning(f"Worker {link_name}: link is down, parking")
                 self._set_link_state(task, link_name, LINK_PARKED)
                 if not self._wait_for_link(task, link_name):
@@ -1181,6 +1190,21 @@ class ParallelDownloader:
             logger.warning(f"Could not read health state for {link_name}: {e}")
             return True
         return bool(status and status.is_usable)
+
+    def _link_released_by_user(self, link_name: str) -> bool:
+        """Whether the hand on the keyboard took this link out of the pool.
+
+        A dead link and a released link are the same to the engine — no more
+        work on either — but only one of them is worth waiting two minutes for.
+        """
+        if not self.health_monitor:
+            return False
+        try:
+            status = self.health_monitor.get_links().get(link_name)
+        except Exception as e:
+            logger.warning(f"Could not read link state for {link_name}: {e}")
+            return False
+        return bool(status and status.user_disabled)
 
     def _wait_for_link(self, task: DownloadTask, link_name: str) -> bool:
         """Park a worker until its link is usable again.

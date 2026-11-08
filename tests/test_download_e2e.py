@@ -785,5 +785,103 @@ class CloseAndReopenTest(unittest.TestCase):
                          [], "a sidecar outlived the finished download")
 
 
+class ReleasedLinkTest(unittest.TestCase):
+    """A connection the user takes back while a download is running.
+
+    The feature exists because a film is buffering on that connection. The
+    engine's side of the promise is narrow and worth pinning down: no new work
+    goes to a released link, the download finishes on what is left, and ticking
+    it again puts it back in without disturbing the running task.
+    """
+
+    def setUp(self):
+        self.server = _Server()
+        self.dir = tempfile.mkdtemp(prefix="lf-e2e-release-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.save_path = os.path.join(self.dir, "out.bin")
+        # Small segments, slowly served: the download has to last long enough
+        # for a connection to leave it and come back.
+        _Handler.delay = 0.08
+
+    def tearDown(self):
+        _Handler.delay = 0.0
+        self.server.stop()
+
+    def _start(self, monitor):
+        dl = ParallelDownloader(health_monitor=monitor,
+                                segment_size=SEGMENT // 8,
+                                idle_poll_interval=0.05,
+                                stall_timeout=30.0)
+        task = dl.create_task(self.server.url, self.save_path)
+        self.claims = []
+        original = dl._download_segment
+
+        def spy(task_, segment, nic_ip, link):
+            # Which connection each segment was actually worked on: the links
+            # are all loopback, so the requests themselves cannot tell them apart.
+            self.claims.append((link.name, segment.start_byte))
+            return original(task_, segment, nic_ip, link)
+
+        dl._download_segment = spy
+        dl.run(task)                     # non-blocking: starts the threads
+        return dl, task
+
+    def _wait(self, predicate, what, timeout=60.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return
+            time.sleep(0.02)
+        self.fail(f"timed out waiting for {what}")
+
+    def _wait_for_the_end(self, task):
+        self._wait(lambda: task.status in ("complete", "failed", "cancelled"),
+                   "the download to end")
+        self.assertEqual("complete", task.status,
+                         f"ended as {task.status}: "
+                         f"{getattr(task, '_fatal_error', None)}")
+
+    def _released_worker_is_gone(self, task):
+        worker = getattr(task, "_workers", {}).get("Link1")
+        return worker is None or not worker.is_alive()
+
+    def test_a_released_connection_does_no_more_work(self):
+        monitor = make_monitor(2)
+        dl, task = self._start(monitor)
+        self._wait(lambda: len(self.claims) >= 2, "two segments to be claimed")
+        self.assertTrue(any(name == "Link1" for name, _ in self.claims),
+                        "Link1 never took a segment: this would prove nothing")
+
+        after = len(self.claims)
+        monitor._links["Link1"].user_disabled = True
+
+        self._wait_for_the_end(task)
+        late = [claim for claim in self.claims[after:] if claim[0] == "Link1"]
+        self.assertEqual([], late, "Link1 kept downloading after being released")
+        with open(self.save_path, "rb") as fh:
+            self.assertEqual(BODY, fh.read(),
+                             "the file left by the remaining connection is not "
+                             "the file that was served")
+
+    def test_taking_it_back_puts_it_to_work_again(self):
+        monitor = make_monitor(2)
+        dl, task = self._start(monitor)
+        self._wait(lambda: len(self.claims) >= 2, "two segments to be claimed")
+
+        monitor._links["Link1"].user_disabled = True
+        self._wait(lambda: self._released_worker_is_gone(task),
+                   "the released connection to stop working")
+
+        after = len(self.claims)
+        monitor._links["Link1"].user_disabled = False
+        self._wait(
+            lambda: any(name == "Link1" for name, _ in self.claims[after:]),
+            "the ticked connection to be put back to work")
+
+        self._wait_for_the_end(task)
+        with open(self.save_path, "rb") as fh:
+            self.assertEqual(BODY, fh.read())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
