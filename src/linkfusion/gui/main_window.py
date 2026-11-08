@@ -9,6 +9,7 @@ import sys
 import os
 import time
 import functools
+import inspect
 import logging
 import logging.handlers
 import tempfile
@@ -128,15 +129,32 @@ def safe_slot(func):
     """
     label = getattr(func, "__qualname__", repr(func))
 
+    # PyQt matches a slot to its signal by looking at the callable's signature,
+    # and a (*args, **kwargs) wrapper has no useful one: it hands the slot every
+    # argument the signal carries. 'clicked' emits a checked flag alongside the
+    # click, so a handler written as def f(self) would be called f(self, False)
+    # and die on TypeError - which the guard below then swallows, leaving the
+    # button looking dead. Work out the real arity once, at import time, and
+    # trim to it.
+    try:
+        _params = list(inspect.signature(func).parameters.values())
+    except (TypeError, ValueError):          # builtins, C functions
+        _params = None
+    _variadic = _params is None or any(p.kind is p.VAR_POSITIONAL for p in _params)
+    _max_positional = None if _variadic else len(_params)
+
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         try:
+            if _max_positional is not None and len(args) > _max_positional:
+                args = args[:_max_positional]
             return func(*args, **kwargs)
         except Exception:
             logger.error(f"Unhandled error in {label}:\n{traceback.format_exc()}")
             report_internal_error()
             return None
 
+    wrapper.__safe_slot__ = True
     return wrapper
 
 
@@ -1070,6 +1088,11 @@ class DownloadPanel(QWidget):
         if self._queue_running:
             # Queue worker drives item transitions; keep the old modal
             # behavior only for a single-item queue.
+            # The engine ticks progress every 0.5s, so a short file can finish
+            # before the first tick and leave the bar at 0, or at whatever the
+            # previous file reached. Now the answer is known: show it.
+            self.progress_bar.setValue(100 if task.status == "complete"
+                                       else min(100, int(task.progress * 100)))
             if len(self._snapshot_items()) == 1:
                 if task.status == "cancelled":
                     kept = ("Partial file deleted."

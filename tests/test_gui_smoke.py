@@ -15,6 +15,8 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 import types
 import unittest
 
@@ -22,13 +24,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from PyQt6.QtWidgets import QApplication  # noqa: E402
+from unittest import mock
+
+from PyQt6.QtWidgets import QApplication, QPushButton, QMessageBox  # noqa: E402
 
 import linkfusion.gui.main_window as mw  # noqa: E402
 from linkfusion.gui.main_window import (  # noqa: E402
     DownloadPanel, InterfaceMonitorWidget, QueueItem, ThroughputGraph,
 )
-from linkfusion.models import LinkStatus, LinkState  # noqa: E402
+from linkfusion.models import DownloadTask, LinkStatus, LinkState  # noqa: E402
 
 APP = None
 
@@ -77,7 +81,13 @@ class FakeDownloader:
         self.max_retries = 3
         self.segment_size = 16 * 1024 * 1024
         self.cancelled = []
+        self.started = []
+        self.paused = []
+        self.resumed = []
         self.callbacks = {}
+        self.block_run = False
+        self.run_entered = threading.Event()
+        self.release = threading.Event()
 
     # Callback registration, mirroring ParallelDownloader.
     def on_progress(self, cb):
@@ -96,10 +106,22 @@ class FakeDownloader:
         self.callbacks["cancelled"] = cb
 
     def create_task(self, url, save_path):
-        return types.SimpleNamespace(url=url, save_path=save_path,
-                                     status="downloading")
+        # A real DownloadTask: the queue worker reads total_size, progress and
+        # friends off it, and a thinner stand-in drifts.
+        task = DownloadTask(url=url, save_path=save_path)
+        task.status = "downloading"
+        return task
 
     def run(self, task):
+        self.started.append(task)
+        if self.block_run:
+            # Hold the queue worker inside a download so the GUI can be driven
+            # against a task that is genuinely in progress.
+            self.run_entered.set()
+            self.release.wait(10)
+            if task.status == "cancelled":
+                return task
+        task.status = "complete"
         return task
 
     def cancel(self, task, delete_file=True):
@@ -107,10 +129,14 @@ class FakeDownloader:
         task.status = "cancelled"
 
     def pause(self, task):
-        return False
+        self.paused.append(task)
+        task.status = "paused"
+        return True
 
     def resume(self, task):
-        return False
+        self.resumed.append(task)
+        task.status = "downloading"
+        return True
 
 
 class FakeProxy:
@@ -159,6 +185,41 @@ class SafeSlotTest(unittest.TestCase):
 
         with self.assertRaises(SystemExit):
             bye()
+
+    def test_forwards_only_the_arguments_the_slot_declares(self):
+        """The guard must stay invisible to PyQt's argument matching.
+
+        safe_slot replaces the method with a (*args, **kwargs) wrapper, so
+        PyQt cannot see how many arguments the real slot accepts and hands it
+        all of them. 'clicked' carries a checked flag: a handler written as
+        def f(self) is called as f(self, False), and TypeError is exactly what
+        used to make every button in the window do nothing.
+        """
+        seen = []
+
+        class Widget:
+            @mw.safe_slot
+            def on_click(self):
+                seen.append("click")
+
+            @mw.safe_slot
+            def on_row(self, row, value):
+                seen.append(("row", row, value))
+
+        w = Widget()
+        w.on_click(False)                      # as clicked.emit(checked) does
+        w.on_row(2, 50)                        # a signal that really has args
+        self.assertEqual(seen, ["click", ("row", 2, 50)])
+
+    def test_a_real_type_error_is_still_reported(self):
+        """Trimming arguments must not hide errors raised inside the slot."""
+        @mw.safe_slot
+        def slot(value):
+            raise TypeError("from inside the body")
+
+        with mock.patch.object(mw, "report_internal_error") as reported:
+            self.assertIsNone(slot(1))
+        reported.assert_called_once()
 
     def test_pyqt_really_does_abort_an_unguarded_slot(self):
         """Why safe_slot exists, rather than a notify() override or excepthook.
@@ -418,6 +479,211 @@ class MainWindowTest(unittest.TestCase):
 
     def test_retries_spinbox_does_not_allow_zero(self):
         self.assertGreaterEqual(self.window.max_retries_spin.minimum(), 1)
+
+
+class SignalWiringTest(unittest.TestCase):
+    """Every button has to reach its handler through its signal.
+
+    The tests above call handlers directly, which is precisely what let a
+    decorator change a button's effective signature without a single test
+    noticing. Here the signal is emitted instead, the way Qt does it.
+    """
+
+    def setUp(self):
+        self.guard_hits = []
+        self._patches = [mock.patch.object(mw, "report_internal_error",
+                                           lambda: self.guard_hits.append(1))]
+        self._patches[0].start()
+        self.downloader = FakeDownloader()
+        self.panel = DownloadPanel(self.downloader)
+
+    def tearDown(self):
+        self.panel._stop_event.set()
+        self.panel._generation += 1
+        for p in self._patches:
+            p.stop()
+
+    def _button(self, label, widget=None):
+        for b in (widget or self.panel).findChildren(QPushButton):
+            if b.text() == label:
+                return b
+        self.fail(f"no button labelled {label!r}")
+
+    def _click_widget(self, button):
+        button.click()
+        APP.processEvents()
+
+    def _click(self, label, widget=None):
+        self._click_widget(self._button(label, widget))
+
+    def _wait_for(self, predicate, what, timeout=5.0):
+        """Pump the event loop: the worker reports through queued signals."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            APP.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.02)
+        self.fail(f"timed out waiting for {what}")
+
+    def assert_no_slot_errors(self):
+        self.assertEqual(self.guard_hits, [],
+                         "a signal was delivered to a slot that could not "
+                         "accept it; the guard swallowed it and the widget "
+                         "did nothing")
+
+    def test_browse_button_opens_the_dialog_and_fills_the_path(self):
+        picked = os.path.join("d:", "downloads")
+        self._patches.append(mock.patch.object(
+            mw, "QFileDialog",
+            types.SimpleNamespace(getExistingDirectory=lambda *a, **k: picked)))
+        self._patches[-1].start()
+
+        self.panel.url_input.setText("http://example.invalid/report.pdf")
+        self._click("Browse...")
+
+        self.assert_no_slot_errors()
+        self.assertEqual(self.panel.output_path.text(),
+                         os.path.join(picked, "report.pdf"))
+
+    def test_browse_button_without_a_url_says_so_instead_of_failing(self):
+        picked = os.path.join("d:", "downloads")
+        self._patches.append(mock.patch.object(
+            mw, "QFileDialog",
+            types.SimpleNamespace(getExistingDirectory=lambda *a, **k: picked)))
+        self._patches[-1].start()
+
+        self._click("Browse...")
+        self.assert_no_slot_errors()
+
+    def test_clear_button_empties_the_inputs(self):
+        self.panel.url_input.setText("http://example.invalid/a.bin")
+        self.panel.output_path.setText(os.path.join("a", "a.bin"))
+        self._click("Clear")
+        self.assert_no_slot_errors()
+        self.assertEqual(self.panel.url_input.text(), "")
+        self.assertEqual(self.panel.output_path.text(), "")
+
+    def test_add_button_queues_the_item(self):
+        self.panel.url_input.setText("http://example.invalid/a.bin")
+        self.panel.output_path.setText(os.path.join("a", "a.bin"))
+        self._click("Add to queue")
+        self.assert_no_slot_errors()
+        self.assertEqual(len(self.panel._queue_items), 1)
+
+    def test_start_button_processes_the_queue(self):
+        self.panel.url_input.setText("http://example.invalid/a.bin")
+        self.panel.output_path.setText(os.path.join("a", "a.bin"))
+        self._click("Add to queue")
+        self._click("Start")
+
+        self.assert_no_slot_errors()
+        item = self.panel._queue_items[0]
+        self._wait_for(lambda: item.status == QueueItem.FINISHED,
+                       "the queued item to finish")
+        self.assertEqual(len(self.downloader.started), 1,
+                         "the Start button never reached the downloader")
+        self._wait_for(lambda: not self.panel._queue_running,
+                       "the queue worker to wind down")
+
+    def test_pause_and_cancel_buttons_are_delivered(self):
+        """Pause/Resume/Cancel against a download that is really in progress."""
+        self.downloader.block_run = True
+        self.panel.url_input.setText("http://example.invalid/a.bin")
+        self.panel.output_path.setText(os.path.join("a", "a.bin"))
+        self._click("Add to queue")
+        self._click("Start")
+
+        try:
+            self.assertTrue(self.downloader.run_entered.wait(5),
+                            "the queue worker never entered the download")
+            self._wait_for(lambda: self.panel.current_task is not None,
+                           "the running item to become current")
+            task = self.panel.current_task
+
+            # The button relabels itself to the next action, so it is held by
+            # reference rather than looked up by text each time.
+            pause_btn = self._button("Pause")
+
+            self._click_widget(pause_btn)
+            self.assert_no_slot_errors()
+            self.assertEqual(self.downloader.paused, [task])
+            self.assertEqual(pause_btn.text(), "Resume")
+
+            self._click_widget(pause_btn)         # same button, now resuming
+            self.assert_no_slot_errors()
+            self.assertEqual(self.downloader.resumed, [task])
+            self.assertEqual(pause_btn.text(), "Pause")
+
+            self._stub_dialogs(QMessageBox.StandardButton.Yes)
+            self._click("Cancel")
+            self.assert_no_slot_errors()
+            self.assertEqual(self.downloader.cancelled, [(task, True)])
+            self.assertTrue(self.panel._cancel_deleted_file)
+        finally:
+            self.downloader.release.set()
+        self._wait_for(lambda: not self.panel._queue_running,
+                       "the queue worker to wind down")
+
+    def _stub_dialogs(self, answer=None):
+        """Modals block the test; answer them instead."""
+        from PyQt6.QtWidgets import QMessageBox as Real
+        answer = Real.StandardButton.No if answer is None else answer
+        p = mock.patch.object(mw, "QMessageBox", types.SimpleNamespace(
+            StandardButton=Real.StandardButton,
+            question=lambda *a, **k: answer,
+            warning=lambda *a, **k: None,
+            information=lambda *a, **k: None,
+            critical=lambda *a, **k: None,
+        ))
+        p.start()
+        self._patches.append(p)
+
+    def test_clear_queue_button_empties_the_queue(self):
+        self.panel._queue_items = [QueueItem("http://e/0", "0.bin")]
+        self.panel._rebuild_queue_table()
+        self._click("Clear Queue")
+        self.assert_no_slot_errors()
+        self.assertEqual(self.panel._queue_items, [])
+
+    def test_refresh_button_updates_the_interface_table(self):
+        monitor = FakeMonitor()
+        widget = InterfaceMonitorWidget(monitor)
+        try:
+            self._click("Refresh", widget)
+        finally:
+            widget.deleteLater()
+        self.assert_no_slot_errors()
+
+    def test_settings_buttons_reach_the_proxy(self):
+        orig = (mw.HealthMonitor, mw.ParallelDownloader, mw.LoadBalancer,
+                mw.SOCKS5Proxy)
+        proxy = FakeProxy()
+        mw.HealthMonitor = lambda *a, **k: FakeMonitor()
+        mw.ParallelDownloader = lambda *a, **k: FakeDownloader()
+        mw.LoadBalancer = lambda *a, **k: types.SimpleNamespace(
+            start=lambda: None, stop=lambda: None)
+        mw.SOCKS5Proxy = lambda *a, **k: proxy
+        try:
+            window = mw.MainWindow()
+            try:
+                window.mode_combo.setCurrentText("Both")
+                window.proxy_port_spin.setValue(1099)
+                self._click("Apply Settings", window)
+                self.assert_no_slot_errors()
+                self.assertTrue(proxy.is_running)
+                self.assertEqual(proxy.port, 1099)
+
+                window.proxy_port_spin.setValue(1100)
+                self._click("Restart Proxy", window)
+                self.assert_no_slot_errors()
+                self.assertEqual(proxy.port, 1100)
+            finally:
+                window._closing = True
+                window.close()
+        finally:
+            mw.HealthMonitor, mw.ParallelDownloader, mw.LoadBalancer, \
+                mw.SOCKS5Proxy = orig
 
 
 if __name__ == "__main__":
