@@ -144,12 +144,15 @@ python tests\test_resilience.py
 
 # End-to-end download against a local HTTP server that supports Range
 # requests: real HEAD, real bound sockets, .part sidecar and rename,
-# a connection dropped mid-segment, and a dead port (no internet needed)
+# a connection dropped mid-segment, a dead port, one shared write handle
+# per download (two links must not wedge each other), and Add to queue ->
+# Start driven through the real panel (no internet needed)
 python tests\test_download_e2e.py
 
 # GUI, offscreen (no display, no bound ports): stale interface rows,
-# queue mutation, operation-mode/port handling, shutdown, and the slot
-# guard that keeps a widget bug from taking the process down
+# queue mutation, operation-mode/port handling, shutdown, the slot guard
+# that keeps a widget bug from taking the process down, and every button
+# clicked through its real signal so a mis-wired handler cannot hide
 $env:QT_QPA_PLATFORM='offscreen'; python tests\test_gui_smoke.py
 
 # Console output: the progress bar and log lines must render (or degrade to
