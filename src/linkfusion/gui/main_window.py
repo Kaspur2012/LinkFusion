@@ -1,0 +1,1126 @@
+"""
+LinkFusion Main Window
+
+PyQt6-based graphical interface for the LinkFusion application.
+Shows live interface monitoring, download management, and load balancing controls.
+"""
+
+import sys
+import os
+import time
+import logging
+import threading
+from typing import Dict, List, Optional
+from pathlib import Path
+from datetime import datetime
+from urllib.parse import urlparse, unquote
+
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView,
+    QPushButton, QLabel, QLineEdit, QFileDialog, QProgressBar,
+    QGroupBox, QFormLayout, QComboBox, QCheckBox, QMessageBox,
+    QStatusBar, QToolBar, QSplitter, QSpinBox, QFrame,
+)
+from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QSize
+from PyQt6.QtGui import QFont, QIcon, QColor, QPixmap, QPainter, QPainterPath, QAction
+
+from linkfusion.models import LinkStatus, LinkState, DownloadTask, DownloadChunk
+from linkfusion.health import HealthMonitor
+from linkfusion.downloader import ParallelDownloader
+from linkfusion.balancer import LoadBalancer, SOCKS5Proxy
+
+logger = logging.getLogger(__name__)
+
+
+class ThroughputGraph(QWidget):
+    """Simple throughput graph widget."""
+    
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(120)
+        self.setMaximumHeight(200)
+        self.data_points: List[float] = []
+        self.max_points = 100
+        self.max_value = 100  # Auto-scale
+        self.label = "Throughput (MB/s)"
+        self.color = QColor(76, 175, 80)  # Green
+    
+    def add_point(self, value: float):
+        self.data_points.append(value)
+        if len(self.data_points) > self.max_points:
+            self.data_points = self.data_points[-self.max_points:]
+        if value > self.max_value:
+            self.max_value = value * 1.2
+        self.update()
+    
+    def clear(self):
+        self.data_points = []
+        self.max_value = 100
+        self.update()
+    
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        
+        width = self.width()
+        height = self.height()
+        margin = 20
+        
+        # Draw label
+        painter.setFont(QFont("Segoe UI", 8))
+        painter.setPen(QColor(150, 150, 150))
+        painter.drawText(5, 15, self.label)
+        
+        if not self.data_points:
+            painter.setPen(QColor(100, 100, 100))
+            painter.drawText(width // 2 - 30, height // 2, "No data")
+            return
+        
+        # Draw grid
+        painter.setPen(QColor(50, 50, 50))
+        for i in range(5):
+            y = margin + (height - 2 * margin) * i // 4
+            painter.drawLine(margin, y, width - 10, y)
+            
+            # Y-axis labels
+            value = self.max_value * (4 - i) / 4
+            painter.drawText(2, y - 2, f"{value:.1f}")
+        
+        # Draw line
+        if len(self.data_points) > 1:
+            step = (width - margin - 10) / (self.max_points - 1)
+            
+            # Build path
+            path = QPainterPath()
+            path.moveTo(margin, height - margin)
+            
+            for i, value in enumerate(self.data_points):
+                x = margin + i * step
+                y = height - margin - (value / self.max_value) * (height - 2 * margin)
+                path.lineTo(x, y)
+            
+            path.lineTo(margin + (len(self.data_points) - 1) * step, height - margin)
+            path.closeSubpath()
+            
+            # Fill area under curve
+            painter.setBrush(self.color.lighter(150).darker(150))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawPath(path)
+            
+            # Draw line on top
+            painter.setPen(self.color)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+            
+            # Draw current value
+            last_value = self.data_points[-1]
+            painter.setPen(QColor(255, 255, 255))
+            last_x = margin + (len(self.data_points) - 1) * step
+            last_y = height - margin - (last_value / self.max_value) * (height - 2 * margin)
+            painter.drawText(int(last_x + 5), int(last_y), f"{last_value:.2f}")
+
+
+class InterfaceMonitorWidget(QWidget):
+    """Widget that displays live interface monitoring."""
+    
+    _links_updated = pyqtSignal(dict)  # Fix #9: cross-thread signal
+    
+    def __init__(self, health_monitor: HealthMonitor, parent=None):
+        super().__init__(parent)
+        self.health_monitor = health_monitor
+        self._setup_ui()
+        self._connect_signals()
+    
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        
+        # Header
+        header = QHBoxLayout()
+        header.addWidget(QLabel("📡 Network Interfaces"))
+        header.addStretch()
+        
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.clicked.connect(self.health_monitor.discover_and_init)
+        header.addWidget(refresh_btn)
+        layout.addLayout(header)
+        
+        # Interface table
+        self.table = QTableWidget()
+        self.table.setColumnCount(8)
+        self.table.setHorizontalHeaderLabels([
+            "Name", "IP Address", "State", "Latency", 
+            "Loss %", "Throughput", "Weight", "Include"
+        ])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        layout.addWidget(self.table)
+        
+        # Status bar
+        status_layout = QHBoxLayout()
+        self.status_label = QLabel("Monitoring...")
+        status_layout.addWidget(self.status_label)
+        status_layout.addStretch()
+        layout.addLayout(status_layout)
+    
+    def _connect_signals(self):
+        # Fix #9: bridge background thread -> GUI thread via signal
+        self.health_monitor.on_update(lambda links: self._links_updated.emit(dict(links)))
+        self._links_updated.connect(self._update_table)
+    
+    def _on_include_toggle(self, link_name: str, state: int):
+        """Toggle user_disabled flag on a link."""
+        disabled = (state == 0)  # Qt.Unchecked = disabled
+        self.health_monitor.set_link_disabled(link_name, disabled)
+        # Update the status label
+        links = self.health_monitor.get_links()
+        usable = sum(1 for l in links.values() if l.is_usable)
+        self.status_label.setText(f"{usable}/{len(links)} interfaces usable for bonding")
+    
+    def _update_table(self, links: Dict[str, LinkStatus]):
+        # Update or add rows
+        current_names = set()
+        
+        for row in range(self.table.rowCount()):
+            name = self.table.item(row, 0).text()
+            current_names.add(name)
+            
+            if name in links:
+                link = links[name]
+                self._update_row(row, link)
+        
+        # Add new interfaces
+        for name, link in links.items():
+            if name not in current_names:
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                self._update_row(row, link)
+        
+        # Update status
+        usable = sum(1 for l in links.values() if l.is_usable)
+        self.status_label.setText(f"{usable}/{len(links)} interfaces usable for bonding")
+    
+    def _update_row(self, row: int, link: LinkStatus):
+        # Name
+        self.table.setItem(row, 0, QTableWidgetItem(link.name))
+        
+        # IP
+        self.table.setItem(row, 1, QTableWidgetItem(link.ip_address))
+        
+        # State
+        state_item = QTableWidgetItem(link.state.value.upper())
+        if link.state == LinkState.UP:
+            state_item.setForeground(QColor(76, 175, 80))
+        elif link.state == LinkState.DOWN:
+            state_item.setForeground(QColor(244, 67, 54))
+        else:
+            state_item.setForeground(QColor(255, 152, 0))
+        self.table.setItem(row, 2, state_item)
+        
+        # Latency
+        latency_str = f"{link.avg_latency:.1f}ms" if link.avg_latency != float('inf') else "N/A"
+        self.table.setItem(row, 3, QTableWidgetItem(latency_str))
+        
+        # Loss
+        loss_str = f"{link.packet_loss:.1f}%"
+        loss_item = QTableWidgetItem(loss_str)
+        if link.packet_loss > 50:
+            loss_item.setForeground(QColor(244, 67, 54))
+        elif link.packet_loss > 10:
+            loss_item.setForeground(QColor(255, 152, 0))
+        self.table.setItem(row, 4, loss_item)
+        
+        # Throughput
+        self.table.setItem(row, 5, QTableWidgetItem(link._format_throughput(link.est_throughput)))
+        
+        # Weight
+        self.table.setItem(row, 6, QTableWidgetItem(f"{link.weight:.2f}"))
+        
+        # Include checkbox
+        checkbox = QCheckBox()
+        checkbox.setChecked(not link.user_disabled)
+        checkbox.stateChanged.connect(
+            lambda state, ln=link.name: self._on_include_toggle(ln, state)
+        )
+        self.table.setCellWidget(row, 7, checkbox)
+
+
+class QueueItem:
+    """One entry in the download queue. Plain Python object; shared between
+    the queue worker thread and the GUI (Qt widgets are only touched on the
+    GUI thread via signals)."""
+
+    QUEUED = "Queued"
+    DOWNLOADING = "Downloading"
+    PAUSED = "Paused"
+    FINISHED = "Finished"
+    FAILED = "Failed"
+    CANCELLED = "Cancelled"
+
+    TERMINAL = {FINISHED, FAILED, CANCELLED}
+
+    def __init__(self, url: str, save_path: str):
+        self.url = url
+        self.save_path = save_path
+        self.display_name = os.path.basename(save_path) or save_path
+        self.status = self.QUEUED
+        self.total_size = 0
+        self.downloaded = 0
+        self.error = ""
+
+    def progress_text(self) -> str:
+        if self.status == self.QUEUED:
+            return "\u2014"
+        if self.status == self.FINISHED:
+            return f"{self.total_size / (1024 * 1024):.1f} MB" if self.total_size else "\u2014"
+        if self.status == self.CANCELLED:
+            return "cancelled"
+        pct = (self.downloaded / self.total_size * 100) if self.total_size else 0
+        if self.status == self.FAILED:
+            return f"{pct:.0f}%"
+        return (f"{pct:.0f}% "
+                f"({self.downloaded / (1024 * 1024):.1f}/"
+                f"{self.total_size / (1024 * 1024):.1f} MB)")
+
+
+class DownloadPanel(QWidget):
+    """Panel for managing downloads."""
+    
+    # Fix #9: cross-thread signals for all downloader callbacks
+    _progress_updated = pyqtSignal(object)
+    _download_complete = pyqtSignal(object)
+    _download_error = pyqtSignal(object, str)
+    _chunk_complete = pyqtSignal(object)
+    # Queue worker thread -> GUI thread
+    _queue_rebuild = pyqtSignal()
+    _item_status = pyqtSignal(object)
+    _item_progress = pyqtSignal(object)
+    _item_started = pyqtSignal()
+    _queue_finished = pyqtSignal(str)
+    
+    def __init__(self, downloader: ParallelDownloader, parent=None):
+        super().__init__(parent)
+        self.downloader = downloader
+        self.current_task: Optional[DownloadTask] = None
+        self.throughput_graph = ThroughputGraph()
+        self.throughput_graph.label = "Combined Throughput (MB/s)"
+        self._queue_items: List[QueueItem] = []
+        self._current_item: Optional[QueueItem] = None
+        self._queue_running = False
+        self._stop_event = threading.Event()
+        self._last_error = ""
+        self._setup_ui()
+        self._connect_signals()
+    
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        
+        # URL input
+        url_layout = QHBoxLayout()
+        self.url_input = QLineEdit()
+        self.url_input.setPlaceholderText("https://example.com/file.zip")
+        url_layout.addWidget(self.url_input, 1)
+        
+        self.add_btn = QPushButton("Add to queue")
+        self.add_btn.clicked.connect(self._add_to_queue)
+        self.add_btn.setMinimumWidth(110)
+        url_layout.addWidget(self.add_btn)
+        
+        layout.addLayout(url_layout)
+        
+        # Output path
+        path_layout = QHBoxLayout()
+        path_layout.addWidget(QLabel("Save to:"))
+        self.output_path = QLineEdit()
+        self.output_path.setPlaceholderText("Select output path...")
+        path_layout.addWidget(self.output_path, 1)
+        
+        browse_btn = QPushButton("Browse...")
+        browse_btn.clicked.connect(self._browse_output)
+        path_layout.addWidget(browse_btn)
+        
+        clear_inputs_btn = QPushButton("Clear")
+        clear_inputs_btn.clicked.connect(self._clear_inputs)
+        clear_inputs_btn.setToolTip("Clear the URL and Save to fields")
+        path_layout.addWidget(clear_inputs_btn)
+        
+        layout.addLayout(path_layout)
+        
+        # Queue control buttons
+        controls_layout = QHBoxLayout()
+        self.start_btn = QPushButton("Start")
+        self.start_btn.clicked.connect(self._start_queue)
+        self.start_btn.setToolTip("Start processing the download queue (one file at a time, in order)")
+        self.start_btn.setMinimumWidth(80)
+        controls_layout.addWidget(self.start_btn)
+        
+        self.pause_btn = QPushButton("Pause")
+        self.pause_btn.clicked.connect(self._toggle_pause)
+        self.pause_btn.setMinimumWidth(80)
+        self.pause_btn.setEnabled(False)
+        controls_layout.addWidget(self.pause_btn)
+        
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.clicked.connect(self._cancel_download)
+        self.cancel_btn.setMinimumWidth(80)
+        self.cancel_btn.setEnabled(False)
+        controls_layout.addWidget(self.cancel_btn)
+        
+        self.clear_queue_btn = QPushButton("Clear Queue")
+        self.clear_queue_btn.clicked.connect(self._clear_queue)
+        self.clear_queue_btn.setToolTip("Stop the current download and remove all queue items")
+        self.clear_queue_btn.setMinimumWidth(100)
+        controls_layout.addWidget(self.clear_queue_btn)
+        
+        controls_layout.addStretch()
+        layout.addLayout(controls_layout)
+        
+        # Throughput graph
+        graph_group = QGroupBox("Live Throughput")
+        graph_layout = QVBoxLayout()
+        graph_layout.addWidget(self.throughput_graph)
+        graph_group.setLayout(graph_layout)
+        layout.addWidget(graph_group)
+        
+        # Progress
+        progress_layout = QVBoxLayout()
+        
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setValue(0)
+        progress_layout.addWidget(self.progress_bar)
+        
+        # Stats
+        stats_layout = QHBoxLayout()
+        self.speed_label = QLabel("Speed: --")
+        self.eta_label = QLabel("ETA: --")
+        self.size_label = QLabel("Size: --")
+        self.segments_label = QLabel("Segments: --")
+        stats_layout.addWidget(self.speed_label)
+        stats_layout.addWidget(self.eta_label)
+        stats_layout.addWidget(self.size_label)
+        stats_layout.addWidget(self.segments_label)
+        progress_layout.addLayout(stats_layout)
+        
+        layout.addLayout(progress_layout)
+        
+        # Download queue
+        queue_group = QGroupBox("Download Queue")
+        queue_layout = QVBoxLayout()
+        self.queue_count_label = QLabel("empty")
+        self.queue_count_label.setStyleSheet("color: gray;")
+        queue_layout.addWidget(self.queue_count_label)
+        
+        self.queue_table = QTableWidget()
+        self.queue_table.setColumnCount(4)
+        self.queue_table.setHorizontalHeaderLabels(
+            ["File", "Status", "Progress", "Actions"]
+        )
+        self.queue_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.queue_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.queue_table.setColumnWidth(3, 100)
+        self.queue_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.queue_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        queue_layout.addWidget(self.queue_table)
+        queue_group.setLayout(queue_layout)
+        layout.addWidget(queue_group)
+        
+        # Chunk details
+        chunk_group = QGroupBox("Download Chunks")
+        chunk_layout = QVBoxLayout()
+        self.chunk_table = QTableWidget()
+        self.chunk_table.setColumnCount(6)
+        self.chunk_table.setHorizontalHeaderLabels([
+            "Link", "Segments Done", "Total Downloaded", "% of File", "Current Speed", "Status"
+        ])
+        self.chunk_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        chunk_layout.addWidget(self.chunk_table)
+        chunk_group.setLayout(chunk_layout)
+        layout.addWidget(chunk_group)
+    
+    def _connect_signals(self):
+        # Fix #9: bridge background threads -> GUI thread via signals
+        self.downloader.on_progress(lambda t: self._progress_updated.emit(t))
+        self.downloader.on_complete(lambda t: self._download_complete.emit(t))
+        self.downloader.on_error(lambda t, e: self._download_error.emit(t, e))
+        self.downloader.on_chunk_complete(lambda c: self._chunk_complete.emit(c))
+        self.downloader.on_cancelled(lambda t: self._download_complete.emit(t))
+        
+        self._progress_updated.connect(self._on_progress)
+        self._download_complete.connect(self._on_complete)
+        self._download_error.connect(self._on_error)
+        self._chunk_complete.connect(self._on_chunk_complete)
+        
+        # Queue worker -> GUI
+        self._queue_rebuild.connect(self._rebuild_queue_table)
+        self._item_status.connect(self._on_item_status)
+        self._item_progress.connect(self._on_item_progress)
+        self._item_started.connect(self._on_item_started)
+        self._queue_finished.connect(self._on_queue_finished)
+    
+    def _derive_filename_from_url(self, url: str) -> str:
+        """Derive a filename from a URL (same logic as cli.py's cmd_download)."""
+        if not url:
+            return "download"
+        parsed = urlparse(url)
+        name = os.path.basename(unquote(parsed.path))
+        return name or "download"
+    
+    def _browse_output(self):
+        current = self.output_path.text().strip()
+        start_dir = os.path.dirname(current) if current else ""
+        folder = QFileDialog.getExistingDirectory(self, "Select Download Folder", start_dir)
+        if not folder:
+            return
+        filename = self._derive_filename_from_url(self.url_input.text().strip())
+        self.output_path.setText(os.path.join(folder, filename))
+    
+    def _clear_inputs(self):
+        """Clear the URL and Save to input fields."""
+        self.url_input.clear()
+        self.output_path.clear()
+    
+    def _add_to_queue(self):
+        """Snapshot the current URL + save path as a new queue item."""
+        url = self.url_input.text().strip()
+        output = self.output_path.text().strip()
+        
+        if not url:
+            QMessageBox.warning(self, "Error", "Please enter a URL")
+            return
+        
+        if not output:
+            QMessageBox.warning(self, "Error", "Please select a save location")
+            return
+        
+        item = QueueItem(url, output)
+        self._queue_items.append(item)
+        self._rebuild_queue_table()
+    
+    def _set_controls(self, active: bool):
+        """Enable/disable the queue control buttons."""
+        self._queue_running = active
+        self.start_btn.setEnabled(not active)
+        self.pause_btn.setEnabled(active)
+        self.cancel_btn.setEnabled(active)
+    
+    def _start_queue(self):
+        """Start processing the queue (one file at a time, in order)."""
+        if self._queue_running:
+            return
+        
+        # Convenience: nothing queued but a full input -> add it first
+        if not self._queue_items:
+            url = self.url_input.text().strip()
+            output = self.output_path.text().strip()
+            if url and output:
+                self._queue_items.append(QueueItem(url, output))
+                self._rebuild_queue_table()
+        
+        if not any(i.status == QueueItem.QUEUED for i in self._queue_items):
+            QMessageBox.information(
+                self, "Queue",
+                "No queued items to start.\nEnter a URL and click 'Add to queue' first."
+            )
+            return
+        
+        self._stop_event.clear()
+        self._set_controls(True)
+        t = threading.Thread(target=self._queue_worker, daemon=True)
+        t.start()
+    
+    def _queue_worker(self):
+        """Background thread: process queued items one at a time, in order."""
+        while not self._stop_event.is_set():
+            item = next(
+                (i for i in self._queue_items if i.status == QueueItem.QUEUED), None
+            )
+            if item is None:
+                break
+            
+            item.status = QueueItem.DOWNLOADING
+            self._current_item = item
+            self._item_started.emit()
+            self._item_status.emit(item)
+            
+            task = self.downloader.create_task(item.url, item.save_path)
+            self.current_task = task
+            self.downloader.run(task)
+            
+            # Wait for terminal state
+            while (not self._stop_event.is_set()
+                   and task.status not in ("complete", "failed", "cancelled")):
+                time.sleep(0.2)
+            
+            if self._stop_event.is_set():
+                break  # forced stop (Clear Queue / app close)
+            
+            item.total_size = task.total_size
+            item.downloaded = task.total_downloaded
+            if task.status == "complete":
+                item.status = QueueItem.FINISHED
+            elif task.status == "cancelled":
+                item.status = QueueItem.CANCELLED
+            else:
+                item.status = QueueItem.FAILED
+                if not item.error:
+                    item.error = self._last_error or "Download failed"
+            
+            self._item_status.emit(item)
+            self._item_progress.emit(item)
+        
+        # Queue exhausted or forced stop: re-enable the controls
+        finished = sum(1 for i in self._queue_items if i.status == QueueItem.FINISHED)
+        total = len(self._queue_items)
+        self._queue_finished.emit(f"Queue finished: {finished}/{total} completed")
+    
+    def _toggle_pause(self):
+        """Toggle between pause and resume for the current download."""
+        if not self.current_task:
+            return
+        
+        item = self._current_item
+        if self.current_task.status == "paused":
+            self.downloader.resume(self.current_task)
+            self.pause_btn.setText("Pause")
+            if item:
+                item.status = QueueItem.DOWNLOADING
+        else:
+            self.downloader.pause(self.current_task)
+            self.pause_btn.setText("Resume")
+            if item:
+                item.status = QueueItem.PAUSED
+        
+        if item:
+            self._item_status.emit(item)
+    
+    def _cancel_download(self):
+        """Cancel the current download only; the rest of the queue continues."""
+        if not self.current_task:
+            return
+        
+        reply = QMessageBox.question(
+            self, "Cancel Download",
+            "Cancel the current download and delete the partial file?\n"
+            "The rest of the queue will continue.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes
+        )
+        
+        if reply == QMessageBox.StandardButton.Yes:
+            self.downloader.cancel(self.current_task, delete_file=True)
+            # The queue worker detects the cancelled state and moves on
+    
+    def _clear_queue(self):
+        """Full reset: stop the current download and remove all queue items."""
+        if self.current_task and self.current_task.status in ("downloading", "paused"):
+            self.downloader.cancel(self.current_task, delete_file=True)
+        self._stop_event.set()
+        self._queue_items = []
+        self._current_item = None
+        self._set_controls(False)
+        self._rebuild_queue_table()
+    
+    def _shutdown(self):
+        """Stop the queue and current download quietly (app close)."""
+        self._stop_event.set()
+        if self.current_task and self.current_task.status in ("downloading", "paused"):
+            self.downloader.cancel(self.current_task, delete_file=False)
+        self._set_controls(False)
+    
+    def _on_progress(self, task: DownloadTask):
+        progress = int(task.progress * 100)
+        self.progress_bar.setValue(progress)
+        
+        speed = task.combined_throughput / (1024 * 1024)  # MB/s
+        self.speed_label.setText(f"Speed: {speed:.2f} MB/s")
+        
+        if task.eta > 0:
+            mins, secs = divmod(int(task.eta), 60)
+            self.eta_label.setText(f"ETA: {mins}m {secs}s")
+        else:
+            self.eta_label.setText("ETA: --")
+        
+        total_mb = task.total_size / (1024 * 1024)
+        downloaded_mb = task.total_downloaded / (1024 * 1024)
+        self.size_label.setText(f"Size: {downloaded_mb:.1f} / {total_mb:.1f} MB")
+        
+        # Update graph
+        self.throughput_graph.add_point(speed)
+        
+        # Global segment count (single figure, not per-link)
+        complete_count = sum(1 for c in task.chunks if c.is_complete)
+        self.segments_label.setText(f"Segments: {complete_count}/{len(task.chunks)}")
+        
+        # Update chunk table
+        self._update_chunk_table(task)
+        
+        # Update the current queue item's progress
+        if self._current_item is not None and task is self.current_task:
+            self._current_item.total_size = task.total_size
+            self._current_item.downloaded = task.total_downloaded
+            self._item_progress.emit(self._current_item)
+    
+    def _on_chunk_complete(self, chunk: DownloadChunk):
+        if self.current_task:
+            self._update_chunk_table(self.current_task)
+    
+    # ------------------------------------------------------------------
+    # Queue table
+    # ------------------------------------------------------------------
+
+    _STATUS_COLORS = {
+        QueueItem.QUEUED: QColor(150, 150, 150),
+        QueueItem.DOWNLOADING: QColor(33, 150, 243),
+        QueueItem.PAUSED: QColor(255, 152, 0),
+        QueueItem.FINISHED: QColor(76, 175, 80),
+        QueueItem.FAILED: QColor(244, 67, 54),
+        QueueItem.CANCELLED: QColor(120, 120, 120),
+    }
+    
+    def _find_row(self, item: QueueItem) -> int:
+        for i, it in enumerate(self._queue_items):
+            if it is item:
+                return i
+        return -1
+    
+    def _rebuild_queue_table(self):
+        self.queue_table.setRowCount(len(self._queue_items))
+        
+        if self._queue_items:
+            queued = sum(1 for i in self._queue_items if i.status == QueueItem.QUEUED)
+            self.queue_count_label.setText(f"{len(self._queue_items)} items ({queued} queued)")
+        else:
+            self.queue_count_label.setText("empty")
+        
+        for row, item in enumerate(self._queue_items):
+            self._fill_item_row(row, item)
+    
+    def _fill_item_row(self, row: int, item: QueueItem):
+        # File name (with URL + path tooltip)
+        file_item = QTableWidgetItem(item.display_name)
+        file_item.setToolTip(f"{item.url}\n\n{item.save_path}")
+        self.queue_table.setItem(row, 0, file_item)
+        
+        # Status
+        status_item = QTableWidgetItem(item.status)
+        status_item.setForeground(self._STATUS_COLORS.get(item.status, QColor(150, 150, 150)))
+        if item.error:
+            status_item.setToolTip(item.error)
+        self.queue_table.setItem(row, 1, status_item)
+        
+        # Progress
+        prog_item = QTableWidgetItem(item.progress_text())
+        if item.error:
+            prog_item.setToolTip(item.error)
+        self.queue_table.setItem(row, 2, prog_item)
+        
+        # Action buttons
+        btns = QWidget()
+        bl = QHBoxLayout(btns)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(2)
+        
+        up = QPushButton("\u2191")
+        down = QPushButton("\u2193")
+        delete = QPushButton("\u2715")
+        for b in (up, down, delete):
+            b.setFixedWidth(28)
+            b.setFixedHeight(22)
+        
+        up.setToolTip("Move up in queue")
+        down.setToolTip("Move down in queue")
+        delete.setToolTip("Remove from queue" +
+                         (" (cancels the download)" if item is self._current_item else ""))
+        
+        is_queued = item.status == QueueItem.QUEUED
+        up.setEnabled(is_queued)
+        down.setEnabled(is_queued)
+        delete.setEnabled(True)
+        
+        up.clicked.connect(lambda _c, i=item: self._on_move_item(i, -1))
+        down.clicked.connect(lambda _c, i=item: self._on_move_item(i, +1))
+        delete.clicked.connect(lambda _c, i=item: self._on_delete_item(i))
+        
+        bl.addWidget(up)
+        bl.addWidget(down)
+        bl.addWidget(delete)
+        bl.addStretch()
+        self.queue_table.setCellWidget(row, 3, btns)
+    
+    def _on_item_status(self, item: QueueItem):
+        row = self._find_row(item)
+        if row == -1:
+            return
+        
+        status_item = self.queue_table.item(row, 1)
+        if status_item:
+            status_item.setText(item.status)
+            status_item.setForeground(self._STATUS_COLORS.get(item.status, QColor(150, 150, 150)))
+            status_item.setToolTip(item.error)
+        
+        # Re-evaluate button enabled state (queued <-> other)
+        widget = self.queue_table.cellWidget(row, 3)
+        if widget:
+            buttons = widget.findChildren(QPushButton)
+            if len(buttons) >= 2:
+                buttons[0].setEnabled(item.status == QueueItem.QUEUED)
+                buttons[1].setEnabled(item.status == QueueItem.QUEUED)
+    
+    def _on_item_progress(self, item: QueueItem):
+        row = self._find_row(item)
+        if row == -1:
+            return
+        prog_item = self.queue_table.item(row, 2)
+        if prog_item:
+            prog_item.setText(item.progress_text())
+            prog_item.setToolTip(item.error)
+    
+    def _on_item_started(self):
+        """A new queue item began downloading: reset per-file widgets."""
+        self.progress_bar.setValue(0)
+        self.pause_btn.setText("Pause")
+        self.throughput_graph.clear()
+        self.chunk_table.setRowCount(0)
+    
+    def _on_queue_finished(self, message: str):
+        self._set_controls(False)
+        self.pause_btn.setText("Pause")
+    
+    def _on_move_item(self, item: QueueItem, delta: int):
+        """Move a queued item up/down. Only queued items can be reordered."""
+        if item.status != QueueItem.QUEUED:
+            return
+        idx = self._find_row(item)
+        new_idx = idx + delta
+        if 0 <= new_idx < len(self._queue_items):
+            if self._queue_items[new_idx].status == QueueItem.QUEUED:
+                self._queue_items[idx], self._queue_items[new_idx] = (
+                    self._queue_items[new_idx], self._queue_items[idx]
+                )
+                self._rebuild_queue_table()
+    
+    def _on_delete_item(self, item: QueueItem):
+        """Remove an item. Deleting the active item cancels its download."""
+        if item is self._current_item:
+            if self.current_task and self.current_task.status in ("downloading", "paused"):
+                self.downloader.cancel(self.current_task, delete_file=True)
+            self._current_item = None
+        if item in self._queue_items:
+            self._queue_items.remove(item)
+        self._rebuild_queue_table()
+    
+    def _on_complete(self, task: DownloadTask):
+        if self._queue_running:
+            # Queue worker drives item transitions; keep the old modal
+            # behavior only for a single-item queue.
+            if len(self._queue_items) == 1:
+                item = self._queue_items[0]
+                if task.status == "cancelled":
+                    QMessageBox.information(
+                        self, "Download Cancelled",
+                        f"Download cancelled.\nPartial file deleted.\n\n"
+                        f"Downloaded: {task.total_downloaded / (1024*1024):.1f} MB"
+                    )
+                else:
+                    QMessageBox.information(
+                        self, "Download Complete",
+                        f"File saved to:\n{task.save_path}\n\n"
+                        f"Time: {task.elapsed_time:.1f}s\n"
+                        f"Avg Speed: {task.combined_throughput / (1024*1024):.2f} MB/s"
+                    )
+            return
+        # No queue active (safety fallback)
+        self._set_controls(False)
+        self.progress_bar.setValue(100)
+    
+    def _on_error(self, task: DownloadTask, error: str):
+        self._last_error = error
+        if self._current_item is not None and task is self.current_task:
+            self._current_item.error = error
+            self._item_progress.emit(self._current_item)
+        
+        if self._queue_running:
+            # Multi-item: stay quiet, the row shows the error.
+            # Single item: keep the old modal.
+            if len(self._queue_items) == 1:
+                QMessageBox.critical(self, "Download Failed", error)
+            return
+        
+        self._set_controls(False)
+        QMessageBox.critical(self, "Download Failed", error)
+    
+    def _update_chunk_table(self, task: DownloadTask):
+        """Show per-link aggregate stats instead of individual segments."""
+        link_stats = getattr(task, '_link_stats', {})
+        if not link_stats:
+            return
+        
+        # Build per-link rows
+        rows = []
+        for name, stats in link_stats.items():
+            segs = stats["segments_completed"]
+            mb = stats["bytes_downloaded"] / 1024 / 1024
+            speed = stats["current_speed"] / 1024 / 1024  # MB/s
+            pct = (stats["bytes_downloaded"] / task.total_downloaded * 100
+                   if task.total_downloaded else 0)
+            
+            # Determine link status
+            active = any(c.link_name == name and c.status == "downloading" for c in task.chunks)
+            has_failed = any(c.link_name == name and c.is_failed for c in task.chunks)
+            status = "failed" if has_failed else ("active" if (active or segs > 0) else "idle")
+            
+            rows.append((name, segs, mb, pct, speed, status))
+        
+        if self.chunk_table.rowCount() != len(rows):
+            self.chunk_table.setRowCount(len(rows))
+        
+        for i, (name, segs, mb, pct, speed, status) in enumerate(rows):
+            self.chunk_table.setItem(i, 0, QTableWidgetItem(name))
+            self.chunk_table.setItem(i, 1, QTableWidgetItem(str(segs)))
+            self.chunk_table.setItem(i, 2, QTableWidgetItem(f"{mb:.1f} MB"))
+            self.chunk_table.setItem(i, 3, QTableWidgetItem(f"{pct:.1f}%"))
+            self.chunk_table.setItem(i, 4, QTableWidgetItem(f"{speed:.1f} MB/s"))
+            
+            status_item = QTableWidgetItem(status)
+            if status == "active":
+                status_item.setForeground(QColor(76, 175, 80))
+            elif status == "failed":
+                status_item.setForeground(QColor(244, 67, 54))
+            self.chunk_table.setItem(i, 5, status_item)
+
+
+class MainWindow(QMainWindow):
+    """Main application window."""
+    
+    def __init__(self):
+        super().__init__()
+        
+        # Core components
+        self.health_monitor = HealthMonitor()
+        self.downloader = ParallelDownloader(health_monitor=self.health_monitor)
+        self.load_balancer = LoadBalancer(health_monitor=self.health_monitor)
+        self.socks_proxy = SOCKS5Proxy(load_balancer=self.load_balancer, port=1080)
+        
+        self._setup_ui()
+        self._start_monitoring()
+    
+    def _setup_ui(self):
+        self.setWindowTitle("LinkFusion - Multi-Connection Accelerator")
+        self.setMinimumSize(900, 700)
+        
+        # Center window
+        screen = QApplication.primaryScreen().availableGeometry()
+        size = self.geometry()
+        self.move(
+            (screen.width() - size.width()) // 2,
+            (screen.height() - size.height()) // 2,
+        )
+        
+        # Central widget with tabs
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QVBoxLayout(central)
+        
+        # Tab widget
+        self.tabs = QTabWidget()
+        
+        # Tab 1: Interface Monitor
+        self.monitor_widget = InterfaceMonitorWidget(self.health_monitor)
+        self.tabs.addTab(self.monitor_widget, "📡 Interfaces")
+        
+        # Tab 2: Download Accelerator
+        self.download_panel = DownloadPanel(self.downloader)
+        self.tabs.addTab(self.download_panel, "⬇ Download Accelerator")
+        
+        # Tab 3: Settings
+        settings_widget = self._create_settings_tab()
+        self.tabs.addTab(settings_widget, "⚙ Settings")
+        
+        main_layout.addWidget(self.tabs)
+        
+        # Status bar
+        self.statusBar().showMessage("Ready")
+    
+    def _create_settings_tab(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        
+        # Mode selection
+        mode_group = QGroupBox("Operation Mode")
+        mode_layout = QVBoxLayout()
+        
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems([
+            "Download Accelerator (Parallel Segmented)",
+            "SOCKS5 Proxy (Multi-WAN Balancing)",
+            "Both",
+        ])
+        mode_layout.addWidget(self.mode_combo)
+        mode_group.setLayout(mode_layout)
+        layout.addWidget(mode_group)
+        
+        # Proxy status
+        proxy_group = QGroupBox("SOCKS5 Proxy")
+        proxy_layout = QVBoxLayout()
+        
+        # Status + port control row
+        status_row = QHBoxLayout()
+        self.proxy_status_label = QLabel("🟢 Running on 127.0.0.1:1080")
+        proxy_status_font = self.proxy_status_label.font()
+        proxy_status_font.setBold(True)
+        self.proxy_status_label.setFont(proxy_status_font)
+        status_row.addWidget(self.proxy_status_label, 1)
+        
+        self.proxy_port_spin = QSpinBox()
+        self.proxy_port_spin.setRange(1024, 65535)
+        self.proxy_port_spin.setValue(1080)
+        self.proxy_port_spin.setFixedWidth(80)
+        status_row.addWidget(QLabel("Port:"))
+        status_row.addWidget(self.proxy_port_spin)
+        
+        self.restart_proxy_btn = QPushButton("Restart Proxy")
+        self.restart_proxy_btn.clicked.connect(self._restart_proxy)
+        status_row.addWidget(self.restart_proxy_btn)
+        
+        proxy_layout.addLayout(status_row)
+        
+        proxy_help = QLabel(
+            "Configure browsers/apps to use SOCKS5 proxy at 127.0.0.1:<port>."
+            " Connections will be balanced across available interfaces."
+        )
+        proxy_help.setWordWrap(True)
+        proxy_help.setStyleSheet("color: gray;")
+        proxy_layout.addWidget(proxy_help)
+        proxy_group.setLayout(proxy_layout)
+        layout.addWidget(proxy_group)
+        
+        # Download settings
+        dl_group = QGroupBox("Download Settings")
+        dl_layout = QFormLayout()
+        
+        self.max_retries_spin = QSpinBox()
+        self.max_retries_spin.setRange(0, 10)
+        self.max_retries_spin.setValue(3)
+        dl_layout.addRow("Max Retries per Chunk:", self.max_retries_spin)
+        
+        self.min_chunk_spin = QSpinBox()
+        self.min_chunk_spin.setRange(1, 256)
+        self.min_chunk_spin.setValue(16)
+        self.min_chunk_spin.setSuffix(" MB")
+        dl_layout.addRow("Segment Size (work unit):", self.min_chunk_spin)
+        
+        dl_group.setLayout(dl_layout)
+        layout.addWidget(dl_group)
+        
+        # Health monitor settings
+        health_group = QGroupBox("Health Monitor Settings")
+        health_layout = QFormLayout()
+        
+        self.ping_interval_spin = QSpinBox()
+        self.ping_interval_spin.setRange(1, 60)
+        self.ping_interval_spin.setValue(2)
+        self.ping_interval_spin.setSuffix(" sec")
+        health_layout.addRow("Ping Interval:", self.ping_interval_spin)
+        
+        self.throughput_interval_spin = QSpinBox()
+        self.throughput_interval_spin.setRange(10, 300)
+        self.throughput_interval_spin.setValue(30)
+        self.throughput_interval_spin.setSuffix(" sec")
+        health_layout.addRow("Throughput Probe Interval:", self.throughput_interval_spin)
+        
+        health_group.setLayout(health_layout)
+        layout.addWidget(health_group)
+        
+        # Apply button
+        apply_btn = QPushButton("Apply Settings")
+        apply_btn.clicked.connect(self._apply_settings)
+        layout.addWidget(apply_btn)
+        
+        layout.addStretch()
+        return widget
+    
+    def _apply_settings(self):
+        self.downloader.max_retries = self.max_retries_spin.value()
+        self.downloader.segment_size = self.min_chunk_spin.value() * 1024 * 1024
+        self.health_monitor.check_interval = self.ping_interval_spin.value()
+        self.health_monitor.throughput_interval = self.throughput_interval_spin.value()
+        
+        # Wire up mode selector
+        mode = self.mode_combo.currentText()
+        if "Proxy" in mode or "Both" in mode:
+            if not self.socks_proxy._running:
+                if self.socks_proxy.start():
+                    self._update_proxy_status()
+                else:
+                    QMessageBox.warning(self, "Proxy Unavailable",
+                        f"Could not bind SOCKS5 proxy to port {self.socks_proxy.port} "
+                        "(likely already in use). Change the port and retry.")
+        else:
+            if self.socks_proxy._running:
+                self.socks_proxy.stop()
+                self._update_proxy_status()
+        
+        self.statusBar().showMessage("Settings applied")
+    
+    def _restart_proxy(self):
+        """Restart proxy with new port."""
+        new_port = self.proxy_port_spin.value()
+        self.socks_proxy.stop()
+        self.socks_proxy.port = new_port
+        if self.socks_proxy.start():
+            self._update_proxy_status()
+            self.statusBar().showMessage(f"Proxy restarted on port {new_port}")
+        else:
+            QMessageBox.warning(self, "Proxy Unavailable",
+                f"Could not bind SOCKS5 proxy to port {new_port} "
+                "(likely already in use). Try a different port.")
+            self.statusBar().showMessage("Proxy restart failed")
+    
+    def _update_proxy_status(self):
+        """Update the proxy status label."""
+        if self.socks_proxy._running:
+            self.proxy_status_label.setText(
+                f"🟢 Running on 127.0.0.1:{self.socks_proxy.port}"
+            )
+        else:
+            self.proxy_status_label.setText(
+                f"🔴 Stopped (port {self.socks_proxy.port})"
+            )
+    
+    def _start_monitoring(self):
+        self.health_monitor.start()
+        self.load_balancer.start()
+        if not self.socks_proxy.start():
+            self._update_proxy_status()
+            # Non-fatal — app can still run without proxy
+            self.statusBar().showMessage(
+                "Warning: SOCKS5 proxy failed to start (port in use)"
+            )
+        self._update_proxy_status()
+    
+    def closeEvent(self, event):
+        self.download_panel._shutdown()
+        self.health_monitor.stop()
+        self.load_balancer.stop()
+        self.socks_proxy.stop()
+        event.accept()
+
+
+def run_gui():
+    """Launch the GUI application."""
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")  # Cross-platform style
+    
+    # Set application icon (if available)
+    # app.setWindowIcon(QIcon("resources/icon.png"))
+    
+    window = MainWindow()
+    window.show()
+    
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    run_gui()

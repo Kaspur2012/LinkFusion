@@ -1,0 +1,1 @@
+"""LinkFusion GUI package."""
