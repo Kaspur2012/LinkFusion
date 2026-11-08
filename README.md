@@ -8,8 +8,8 @@ A Windows application that combines multiple internet connections for faster agg
 - **Live Work-Stealing** — Segments sit in a shared queue and each link runs one worker that pulls the next segment, so faster links naturally finish more work; idle workers can steal the tail of a slow in-progress segment.
 - **SOCKS5 Proxy Load Balancer** — Local SOCKS5 proxy that distributes client connections across available NICs. Point browsers/apps at `127.0.0.1:1080` for balanced traffic.
 - **Live Interface Monitoring** — Real-time latency, packet loss (sliding window), and estimated throughput per interface.
-- **Connections You Leave Alone** — Every connection is ticked for downloads and can be unticked, from the Download tab or the Interfaces tab. An unticked connection is handed back to the rest of the PC — the film, the call, the game — while the download carries on over the ones still ticked.
-- **Per-Link Download Status** — The per-link table reports what each connection is doing now: `active`, `idle`, `stalled` (working, nothing moving), `unstable`, `down`, `done`. Bytes and speed are credited as they arrive, and drop to zero on their own when a link stops.
+- **Connections You Leave Alone** — Every connection has a ticked box in front of its name in the Download Chunks table. Untick one and it is handed back to the rest of the PC — the film, the call, the game — while the download carries on over the ones still ticked. The Interfaces tab carries the same switch.
+- **Per-Link Download Status** — Every connection has a row, whether or not it has fetched anything yet, saying what it is doing now: `active`, `idle`, `stalled` (working, nothing moving), `unstable`, `down`, `done`, or `free` — kept for other apps. Bytes and speed are credited as they arrive, and drop to zero on their own when a link stops.
 - **Load-Aware Assignment** — The downloader self-balances through the segment queue; the proxy scores each link by measured throughput, latency, and current flow count.
 - **Automatic Failover** — Failed segments are retried and handed off to other links (with a bounded number of hand-offs so a task always terminates); a link that goes down parks its worker and is re-adopted mid-download when it comes back.
 - **Resume Across Restarts** — What a download has already fetched is kept, and so is the list of downloads and the settings. Close the program with something half-done, open it the next day, and the file is still in the queue with its percentage; **Start** continues from the bytes on disk instead of fetching them again.
@@ -39,8 +39,8 @@ python main.py
 
 The GUI starts the health monitor and the load balancer automatically. The SOCKS5 proxy listens only when the operation mode asks for it — Settings → *SOCKS5 Proxy* or *Both* and then *Apply Settings* — on the port set there (default `127.0.0.1:1080`); the status line on the Settings tab always says whether it is listening. It has three tabs:
 
-- **📡 Interfaces** — per-interface table (state, latency, packet loss, throughput) with live throughput graphs, and an *Include* checkbox that takes an interface out of rotation. It is the same switch as the *Connections* row on the Download tab, whichever of the two you change.
-- **⬇ Download Accelerator** — URL input, save-path picker, a *Connections* row for choosing which connections a download may use, download queue, progress, live speed/ETA, and a per-segment status table.
+- **📡 Interfaces** — per-interface table (state, latency, packet loss, throughput) with live throughput graphs, and an *Include* checkbox that takes an interface out of rotation. It is the same switch as the box in front of that connection's name in the Download Chunks table, whichever of the two you change.
+- **⬇ Download Accelerator** — URL input, save-path picker, download queue, progress, live speed/ETA, and the *Download Chunks* table: one row per connection, led by the box that keeps it for the downloads or leaves it free, then what it has fetched, its share of the file, its speed, and its status.
 - **⚙ Settings** — operation mode (Download Accelerator / SOCKS5 Proxy / Both), proxy port with a *Restart Proxy* button, retries per segment, segment size (1–256 MB, default 96), ping interval, and throughput probe interval. *Apply Settings* applies the mode and port immediately and remembers the values, so the next session starts with them.
 
 Anything the GUI does unexpectedly is written to `%LOCALAPPDATA%\LinkFusion\linkfusion.log` (rotating, 1 MB × 3) — the windowed build has no console, so that file is where a download's retries and any internal error end up. The same folder holds `queue.json` (the download list) and `settings.json`.
@@ -70,11 +70,11 @@ The same record is written for `--cli download`, so re-running the same command 
 
 ### Keeping One Connection Free
 
-A download takes every connection it is allowed to use, which is exactly the wrong thing to do while something else on the PC is trying to stream. Under the queue buttons, the Download Accelerator tab lists every connection with a tick box:
+A download takes every connection it is allowed to use, which is exactly the wrong thing to do while something else on the PC is trying to stream. The Download Chunks table below the queue lists every connection the program can see — before anything has downloaded, which is usually when you want to say this — each led by a box in front of its name:
 
-- **Untick a connection** to take it out of the downloads. It keeps carrying everything else on the PC, and the line under the boxes says what is left: `Used for downloads: Ethernet 2 · left free: Wi-Fi 2`.
+- **Untick a connection** to take it out of the downloads. It keeps carrying everything else on the PC, and its row reads `free`: not idle, not broken, just not the downloader's.
 - **Tick it again** to hand it back. A download that is already running picks it up again within a second, with nothing to restart.
-- Both tabs are one switch: the **Include** checkbox on 📡 Interfaces and the box on the Download tab read and write the same state, so they cannot end up disagreeing.
+- Both tabs are one switch: the **Include** checkbox on 📡 Interfaces and the box in front of the name on the Download tab read and write the same state, so they cannot end up disagreeing.
 - The change takes effect between segments. The bytes already being fetched on that connection are finished first — up to one segment of bandwidth (96 MB by default) is still spent there — then that worker stops. Nothing is lost or fetched twice: the download carries on over what is ticked.
 - The last connection carrying the download cannot be unticked while it is running, because a download with nothing to bind to fails outright; pause or finish it first. With nothing ticked at all, **Start** says so instead of starting a download that cannot work.
 - Unticking a connection also takes it out of the SOCKS5 proxy's rotation — one switch meaning "this connection is not the downloader's".
@@ -194,9 +194,11 @@ python tests\test_download_e2e.py
 # GUI, offscreen (no display, no bound ports): stale interface rows,
 # queue mutation, operation-mode/port handling, shutdown, the slot guard
 # that keeps a widget bug from taking the process down, the download list
-# and settings as a later session reads them, the connection ticks on both
-# tabs (one setting, and the last live connection not released mid-download),
-# and every button clicked
+# and settings as a later session reads them, the connection ticks that
+# lead each row of the Download Chunks table (one setting shared with the
+# Interfaces tab, a row for every connection before anything downloads, a
+# released one reading free, and the last live connection not released
+# mid-download), and every button clicked
 # through its real signal so a mis-wired handler cannot hide. Dialogs are
 # answered by the test: an unstubbed modal blocks forever offscreen
 $env:QT_QPA_PLATFORM='offscreen'; python tests\test_gui_smoke.py
@@ -226,11 +228,12 @@ There are also two in-process GUI smoke scripts for the download queue (`tests\s
 5. Bytes already on disk are credited to progress at once and left out of the reported speed, so a resumed download shows the rate it is really fetching at
 
 ### Keeping a Connection Out of a Download
-1. Unticking a connection sets `user_disabled` on its link, which is what `is_usable` reports and therefore what both the downloader and the proxy choose links from
-2. A worker re-reads its own link at the top of every loop, so a released connection finishes the segment in flight and then stops rather than pulling another
-3. A release is logged as *released for other apps, stopping* rather than as a link failure, and no reconnect patience is spent waiting for it to come back
-4. Ticking it again needs nothing: the mid-download adoption check hands a worker to any usable link that does not have a live one, within half a second
-5. The last connection actually carrying traffic cannot be released while a download runs — one live link is the difference between a slower download and a failed one
+1. The box in front of a connection's name in the Download Chunks table sets `user_disabled` on its link, which is what `is_usable` reports and therefore what both the downloader and the proxy choose links from
+2. The rows come from the health monitor rather than from the download, so every connection has a row and a box before it has fetched anything — which is when the choice is normally made
+3. A worker re-reads its own link at the top of every loop, so a released connection finishes the segment in flight and then stops rather than pulling another
+4. A release is logged as *released for other apps, stopping* rather than as a link failure, and no reconnect patience is spent waiting for it to come back
+5. Ticking it again needs nothing: the mid-download adoption check hands a worker to any usable link that does not have a live one, within half a second
+6. The last connection actually carrying traffic cannot be released while a download runs — one live link is the difference between a slower download and a failed one
 
 ### SOCKS5 Proxy Balancing
 1. Proxy listens on `127.0.0.1:1080`
