@@ -86,6 +86,7 @@ class DownloadChunk:
     max_retries: int = 3
     steal_requested_at: Optional[int] = None   # byte offset at which the owner should stop
     steal_claimed: bool = False                # prevents two idle workers claiming the same victim
+    requeue_count: int = 0                     # times handed back to the pool after a failure
     
     @property
     def size(self) -> int:
@@ -125,6 +126,15 @@ class DownloadTask:
         if self.total_size == 0:
             return 0
         return self.total_downloaded / self.total_size
+
+    @property
+    def write_path(self) -> str:
+        """Path bytes are actually written to while downloading.
+
+        run() points this at a '.part' sibling so the real destination is only
+        ever a complete file. Falls back to save_path when no sidecar is in use.
+        """
+        return getattr(self, '_part_path', None) or self.save_path
     
     @property
     def elapsed_time(self) -> float:

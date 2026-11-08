@@ -10,10 +10,26 @@ with no upfront ratio estimation needed.
 
 Requires server support for HTTP Range requests (Accept-Ranges: bytes),
 which most CDNs and file hosts provide.
+
+Failure and resilience rules (see docs/README "What happens when a link drops"):
+  * Every segment has a bounded number of lifetimes. A segment that keeps
+    failing is marked failed instead of bouncing around the queue forever, so
+    a task always reaches a terminal state.
+  * Errors are classified: a server refusal (404/403, Range ignored) fails
+    fast, while a network blip is retried and re-handoff'ed.
+  * A worker whose link goes DOWN parks instead of exiting, and re-resolves
+    the link's IP when it comes back (a reconnect may bring a new address).
+  * Links that come back mid-download are adopted with a fresh worker, so
+    capacity regained after a reconnect is actually used.
+  * Bytes are written to a '.part' sibling and renamed on success, so the
+    destination is never a full-size partial file.
 """
 
+import http.client
 import os
 import queue
+import socket
+import tempfile
 import threading
 import time
 import logging
@@ -38,96 +54,194 @@ STEAL_SAFETY_MARGIN = 512 * 1024          # buffer past current progress before 
 MIN_SPLIT_REMAINDER = 512 * 1024          # remainder segment must be worth creating
 IDLE_POLL_INTERVAL = 0.5                  # seconds a worker blocks waiting for new/stolen work
 
+# Termination tunables — a download must always reach a terminal state
+MAX_SEGMENT_CYCLES = 4        # hand-offs a segment gets before it is declared failed
+RECONNECT_PATIENCE = 120.0    # tolerate zero usable links for this long
+STALL_TIMEOUT = 180.0         # abort if not a single byte moves for this long
+LINK_POLL_INTERVAL = 1.0      # how often a parked worker re-checks its link
+CANCEL_JOIN_BUDGET = 5.0      # total seconds cancel() will wait for workers
+
+# Suffix used while downloading; renamed away only on success
+PART_SUFFIX = ".linkfusion.part"
+
+# HTTP statuses that are worth retrying rather than giving up on
+TRANSIENT_STATUS = {408, 425, 429}
+
+RETRY_BACKOFF_CAP = 10.0      # cap for the exponential retry backoff
+
+
+class PermanentDownloadError(Exception):
+    """The server refused this file/range — retrying it will not help."""
+
+
+class TransientDownloadError(Exception):
+    """Network-level failure — worth retrying, possibly on another link."""
+
+
+_TRANSIENT_EXCEPTIONS = (
+    requests.exceptions.ConnectionError,     # includes DNS + reset + bind failures
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+    requests.exceptions.ContentDecodingError,
+    requests.exceptions.TooManyRedirects,
+    socket.timeout,
+    http.client.HTTPException,
+    ConnectionError,                          # builtin, covers BrokenPipe/Reset
+    TimeoutError,                             # builtin, covers socket.timeout
+)
+
+
+def classify_error(exc: BaseException) -> str:
+    """Classify an exception as 'permanent' or 'transient'.
+
+    Anything we do not recognise is treated as transient: the per-segment
+    hand-off cap bounds how often it can be retried, so an unknown error still
+    terminates — it just gets the benefit of the doubt first.
+    """
+    if isinstance(exc, PermanentDownloadError):
+        return "permanent"
+    if isinstance(exc, TransientDownloadError):
+        return "transient"
+    if isinstance(exc, requests.exceptions.HTTPError):
+        status = getattr(getattr(exc, "response", None), "status_code", 0) or 0
+        if status in TRANSIENT_STATUS or status >= 500:
+            return "transient"
+        return "permanent"
+    if isinstance(exc, ValueError):
+        # Our own integrity checks (Range ignored, short body) raise these only
+        # for protocol violations; genuine bad-input bugs fail the same way.
+        return "permanent"
+    if isinstance(exc, _TRANSIENT_EXCEPTIONS):
+        return "transient"
+    return "transient"
+
 
 class ParallelDownloader:
     """
     Downloads a single file by splitting it into segments across multiple NICs.
-    
+
     Uses a work-queue approach: segments are placed in a shared queue,
     and each link has one worker thread pulling segments until the queue
     is empty. Faster links naturally do more work.
-    
+
     Usage:
         downloader = ParallelDownloader()
         task = downloader.create_task(url, save_path)
         downloader.run(task)
     """
-    
+
     def __init__(self, health_monitor: Optional[HealthMonitor] = None,
                  max_retries: int = 3, segment_size: int = DEFAULT_SEGMENT_SIZE,
                  min_steal_remaining: int = MIN_STEAL_REMAINING,
                  steal_safety_margin: int = STEAL_SAFETY_MARGIN,
                  min_split_remainder: int = MIN_SPLIT_REMAINDER,
-                 idle_poll_interval: float = IDLE_POLL_INTERVAL):
+                 idle_poll_interval: float = IDLE_POLL_INTERVAL,
+                 max_segment_cycles: int = MAX_SEGMENT_CYCLES,
+                 reconnect_patience: float = RECONNECT_PATIENCE,
+                 stall_timeout: float = STALL_TIMEOUT):
         self.health_monitor = health_monitor
-        self.max_retries = max_retries
+        # 0 retries would mean "never even try", so clamp to one real attempt
+        self.max_retries = max(1, int(max_retries))
         self.segment_size = segment_size
         self.min_steal_remaining = min_steal_remaining
         self.steal_safety_margin = steal_safety_margin
         self.min_split_remainder = min_split_remainder
         self.idle_poll_interval = idle_poll_interval
-        
+        self.max_segment_cycles = max(1, int(max_segment_cycles))
+        self.reconnect_patience = reconnect_patience
+        self.stall_timeout = stall_timeout
+
         self._lock = threading.Lock()
-        
+
         # Progress callbacks
         self._on_progress: Optional[Callable] = None
         self._on_chunk_complete: Optional[Callable] = None
         self._on_complete: Optional[Callable] = None
         self._on_error: Optional[Callable] = None
         self._on_cancelled: Optional[Callable] = None
-    
+
     def on_progress(self, callback: Callable):
         """Callback(task: DownloadTask) called on progress updates."""
         self._on_progress = callback
-    
+
     def on_chunk_complete(self, callback: Callable):
         """Callback(chunk: DownloadChunk) called when a segment finishes."""
         self._on_chunk_complete = callback
-    
+
     def on_complete(self, callback: Callable):
         """Callback(task: DownloadTask) called when download completes."""
         self._on_complete = callback
-    
+
     def on_error(self, callback: Callable):
         """Callback(task: DownloadTask, error: str) called on errors."""
         self._on_error = callback
-    
+
     def on_cancelled(self, callback: Callable):
         """Callback(task: DownloadTask) called when download is cancelled."""
         self._on_cancelled = callback
-    
+
     def create_task(self, url: str, save_path: str) -> DownloadTask:
         """Create a download task (doesn't start downloading)."""
         return DownloadTask(url=url, save_path=save_path)
-    
+
+    # ------------------------------------------------------------------ run
+
     def run(self, task: DownloadTask) -> DownloadTask:
         """
         Run a download task. Non-blocking — starts threads and returns.
         Uses work-queue: one worker thread per link, pulling segments.
+
+        Never raises: a setup failure leaves the task 'failed' with a reason,
+        so callers polling task.status always see a terminal state.
         """
         task._cancel_event = threading.Event()
         task._pause_event = threading.Event()  # set() = paused
         task.status = "downloading"
         task.start_time = time.time()
         task._threads = []
-        
+        task._workers = {}
+        task._fatal_error = None
+        task._last_byte_ts = time.time()
+        task._last_usable_ts = time.time()
+        task._finalized = False
+        task._part_path = task.save_path + PART_SUFFIX
+
+        try:
+            return self._run_inner(task)
+        except Exception as e:
+            logger.exception(f"Download setup failed: {e}")
+            task.status = "failed"
+            task.end_time = time.time()
+            self._fire(self._on_error, task, f"Setup failed: {e}")
+            return task
+
+    def _run_inner(self, task: DownloadTask) -> DownloadTask:
         # Step 1: Get file info
         error = self._get_file_info(task)
         if error:
             task.status = "failed"
+            task.end_time = time.time()
             if self._on_error:
                 self._on_error(task, error)
             return task
-        
+
+        # Cancelled while we were doing the HEAD request — stop before we
+        # create any file on disk (cancel() has already run its cleanup).
+        if task._cancel_event.is_set():
+            task.status = "cancelled"
+            task.end_time = time.time()
+            return task
+
         # Step 2: Get available links
         links = self._get_available_links()
         if not links:
             error = "No usable network interfaces available"
             task.status = "failed"
+            task.end_time = time.time()
             if self._on_error:
                 self._on_error(task, error)
             return task
-        
+
         # Step 3: Split into segments or single-chunk fallback
         if task._supports_range:
             segments = self._split_into_segments(task.total_size)
@@ -138,12 +252,12 @@ class ParallelDownloader:
                 link_name=best_link.name, max_retries=self.max_retries
             )]
         task.chunks = segments
-        
+
         # Step 4: Create shared segment queue
         task._segment_queue = queue.Queue()
         for seg in segments:
             task._segment_queue.put(seg)
-        
+
         # Step 5: Per-link stats tracking (for GUI aggregate display)
         task._link_stats: Dict[str, Dict] = {}
         for link in links:
@@ -154,132 +268,171 @@ class ParallelDownloader:
                 "last_speed_time": time.time(),
                 "last_speed_bytes": 0,
             }
-        
+
         logger.info(f"Starting download: {task.url}")
         logger.info(f"File size: {task.total_size} bytes")
         logger.info(f"Segments: {len(segments)}, Links: {len(links)}")
-        
-        # Step 6: Pre-allocate output file
-        self._preallocate_file(task.save_path, task.total_size)
-        
+
+        # Step 6: Pre-allocate the .part output file
+        self._preallocate_file(task.write_path, task.total_size)
+
         # Step 7: Start one worker thread per LINK (not per segment)
         for link in links:
-            t = threading.Thread(target=self._link_worker, args=(task, link), daemon=True)
-            t.name = f"worker-{link.name}"
-            t.start()
-            task._threads.append(t)
-        
+            task._workers[link.name] = self._spawn_worker(task, link)
+
         # Step 8: Start progress tracker
-        tracker = threading.Thread(target=self._track_progress, args=(task, links), daemon=True)
+        tracker = threading.Thread(target=self._track_progress, args=(task, links),
+                                  daemon=True, name="progress-tracker")
         tracker.start()
         task._threads.append(tracker)
-        
+
         return task
-    
+
+    def _spawn_worker(self, task: DownloadTask, link: LinkStatus) -> threading.Thread:
+        """Start a worker for a link and register it (used at start and on adopt)."""
+        t = threading.Thread(target=self._link_worker, args=(task, link),
+                             daemon=True, name=f"worker-{link.name}")
+        task._threads.append(t)
+        task._workers[link.name] = t
+        t.start()
+        return t
+
+    # ---------------------------------------------------------------- control
+
     def cancel(self, task: DownloadTask, delete_file: bool = True):
         """Cancel a running download and optionally delete the partial file."""
         if hasattr(task, '_cancel_event'):
             task._cancel_event.set()
         task.status = "cancelled"
-        if hasattr(task, '_active_sessions'):
-            for session in task._active_sessions:
-                try:
-                    session.close()
-                except Exception:
-                    pass
-        
-        # Wait for worker threads to close file handles (up to 5s)
-        if hasattr(task, '_threads'):
-            worker_threads = [t for t in task._threads if "worker-" in t.name]
-            for t in worker_threads:
-                t.join(timeout=5)
-        
-        # Auto-delete incomplete file
-        if delete_file and task.save_path and os.path.exists(task.save_path):
+
+        # Close in-flight sessions so blocked reads raise promptly. Snapshot
+        # under the lock — workers mutate the list concurrently.
+        with self._lock:
+            sessions = list(getattr(task, '_active_sessions', []))
+        for session in sessions:
             try:
-                os.remove(task.save_path)
-                logger.info(f"Cleaned up partial file: {task.save_path}")
-            except Exception as e:
-                logger.warning(f"Could not delete partial file: {e}")
-        
+                session.close()
+            except Exception:
+                pass
+
+        # Wait for worker threads to close file handles — bounded overall, not
+        # per thread, so callers (the GUI) cannot freeze for N links x 5s.
+        deadline = time.time() + CANCEL_JOIN_BUDGET
+        for t in getattr(task, '_threads', []):
+            if "worker-" not in t.name:
+                continue
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            t.join(timeout=remaining)
+
+        # Auto-delete incomplete file (the .part sidecar, and the destination
+        # only if we had already renamed onto it)
+        if delete_file:
+            for path in (task.write_path, task.save_path if getattr(task, '_finalized', False) else None):
+                if not path or not os.path.exists(path):
+                    continue
+                try:
+                    os.remove(path)
+                    logger.info(f"Cleaned up partial file: {path}")
+                except Exception as e:
+                    logger.warning(f"Could not delete partial file: {e}")
+
         # Fire cancelled callback
         if self._on_cancelled:
             try:
                 self._on_cancelled(task)
             except Exception as e:
                 logger.error(f"Cancelled callback error: {e}")
-    
-    def pause(self, task: DownloadTask):
-        """Pause a running download. Workers finish current segment, then wait."""
-        if hasattr(task, '_pause_event'):
-            task._pause_event.set()
-            task.status = "paused"
-            logger.info(f"Download paused: {task.url}")
-    
-    def resume(self, task: DownloadTask):
-        """Resume a paused download. Requeue incomplete segments and restart workers."""
-        if hasattr(task, '_pause_event'):
-            task._pause_event.clear()
-            task.status = "downloading"
-            logger.info(f"Download resumed: {task.url}")
-            
-            # Requeue any in-progress segments so workers pick them up
-            if hasattr(task, '_segment_queue'):
-                for chunk in task.chunks:
-                    if chunk.status in ("downloading", "retrying"):
-                        chunk.status = "pending"
-                        chunk.downloaded_bytes = 0
-                        chunk.steal_requested_at = None
-                        chunk.steal_claimed = False
-                        try:
-                            task._segment_queue.put(chunk)
-                        except Exception:
-                            pass
-    
+
+    def pause(self, task: DownloadTask) -> bool:
+        """Pause a running download.
+
+        Workers finish the current 64KB block, hand back the rest of their
+        segment and wait. Only an actively downloading task can be paused —
+        otherwise pausing a finished/cancelled task would resurrect it and
+        strand whoever is waiting for a terminal status.
+        """
+        if not hasattr(task, '_pause_event') or task.status != "downloading":
+            return False
+        task._pause_event.set()
+        task.status = "paused"
+        logger.info(f"Download paused: {task.url}")
+        return True
+
+    def resume(self, task: DownloadTask) -> bool:
+        """Resume a paused download.
+
+        Deliberately does not touch segment state: an interrupted segment is
+        requeued by the worker that owns it (which also preserves the bytes it
+        already wrote), so the same byte range can never be fetched twice.
+        """
+        if not hasattr(task, '_pause_event') or task.status != "paused":
+            return False
+        task._pause_event.clear()
+        task.status = "downloading"
+        logger.info(f"Download resumed: {task.url}")
+        return True
+
+    # ---------------------------------------------------------------- setup
+
     def _get_file_info(self, task: DownloadTask) -> Optional[str]:
         """Get file size and Range support via HEAD request. Returns error or None."""
         links = self._get_available_links()
         if not links:
-            return "No available links"
-        
+            return "No usable network interfaces available"
+
         best_link = max(links, key=lambda l: l.weight)
-        
-        try:
-            result = SocketBinder.http_head_with_nic(
-                best_link.ip_address, task.url, timeout=15
-            )
-            
+
+        last_error = None
+        for link in [best_link] + [l for l in links if l is not best_link]:
+            try:
+                result = SocketBinder.http_head_with_nic(
+                    link.ip_address, task.url, timeout=15
+                )
+            except Exception as e:
+                last_error = f"Failed to get file info: {e}"
+                logger.warning(f"HEAD via {link.name} failed: {e}")
+                continue
+
+            if result["status_code"] in TRANSIENT_STATUS or result["status_code"] >= 500:
+                last_error = f"Server returned status {result['status_code']}"
+                logger.warning(f"HEAD via {link.name}: status {result['status_code']}")
+                continue
+
             if result["status_code"] != 200:
-                return f"Server returned status {result['status_code']}"
-            
+                # A refusal is a refusal on every link — fail immediately
+                return (f"Server returned status {result['status_code']}"
+                        f" for {task.url}")
+
             task.total_size = result["content_length"]
-            
+
             if not result["accept_ranges"]:
                 logger.warning("Server does not support Range requests. "
                              "Falling back to single-link download.")
                 task._supports_range = False
             else:
                 task._supports_range = True
-            
+
             if task.total_size == 0:
                 return "File size is 0 or unknown"
-            
+
             return None
-        
-        except Exception as e:
-            return f"Failed to get file info: {e}"
-    
+
+        return last_error or "Failed to get file info"
+
     def _get_available_links(self) -> List[LinkStatus]:
         """Get available links for downloading."""
         if self.health_monitor:
             links = self.health_monitor.get_usable_links()
             if links:
                 return links
-        
+            return []
+
         # Fallback: discover interfaces directly
         from linkfusion.nic import NICDiscovery
         from linkfusion.models import LinkStatus, LinkState
-        
+
         interfaces = NICDiscovery.get_interfaces()
         links = []
         for iface in interfaces:
@@ -293,11 +446,11 @@ class ParallelDownloader:
                     est_throughput=1024 * 1024,
                 ))
         return links
-    
+
     def _split_into_segments(self, total_size: int) -> List[DownloadChunk]:
         """
         Split file into many small fixed-size segments for dynamic work-stealing.
-        
+
         Each segment is segment_size bytes (default 16MB). A fast link finishes
         segments quickly and pulls more from the queue — self-balancing with no
         upfront ratio estimation needed.
@@ -313,33 +466,55 @@ class ParallelDownloader:
             ))
             start = end + 1
         return segments
-    
+
     def _preallocate_file(self, path: str, size: int):
         """Pre-allocate file with correct size for parallel writing."""
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with open(path, 'wb') as f:
-            f.seek(size - 1)
-            f.write(b'\x00')
-    
+            f.truncate(size)
+
+    # ---------------------------------------------------------------- workers
+
     def _link_worker(self, task: DownloadTask, link: LinkStatus):
         """
         Worker thread for a single link. Pulls segments from the shared
         queue and downloads them. Pauses when _pause_event is set.
-        
+
         When the queue is empty, the worker tries to steal the tail of a
         slow segment (Task 2.3) instead of exiting immediately.
+
+        If the link goes DOWN the worker parks and waits for it to return
+        instead of exiting, so a reconnect does not cost the download a link.
         """
-        nic_ip = self._find_nic_ip(link.name)
-        if not nic_ip:
-            logger.error(f"Could not find NIC IP for {link.name}")
-            return
-        
+        link_name = link.name
+
         while not task._cancel_event.is_set():
+            if getattr(task, "_fatal_error", None):
+                logger.info(f"Worker {link_name}: download already failed, exiting")
+                return
+
             # Wait if paused
             if task._pause_event.is_set():
-                time.sleep(0.5)
+                task._cancel_event.wait(0.5)
                 continue
-            
+
+            # Wait if our link is down (only meaningful with a health monitor)
+            if self.health_monitor and not self._link_is_usable(task, link_name):
+                logger.warning(f"Worker {link_name}: link is down, parking")
+                if not self._wait_for_link(task, link_name):
+                    return
+                logger.info(f"Worker {link_name}: link is back, resuming")
+                continue
+
+            # Resolve the NIC IP every iteration: after a reconnect the adapter
+            # can come back with a different address.
+            nic_ip = self._find_nic_ip(link_name)
+            if not nic_ip:
+                if not self._wait_for_link(task, link_name):
+                    logger.error(f"Could not find NIC IP for {link_name}")
+                    return
+                continue
+
             # Pull next segment from queue (blocking with timeout so we can
             # attempt work-stealing while idle)
             try:
@@ -356,62 +531,73 @@ class ParallelDownloader:
                     logger.info(f"Worker {link.name}: no more work, exiting")
                     return
                 continue  # something's still in flight elsewhere; keep polling
-            
-            # Assign this segment to this link
-            segment.link_name = link.name
-            
+
+            # Paused while we were waiting for a segment — hand it straight back
+            if task._pause_event.is_set() or task._cancel_event.is_set():
+                task._segment_queue.put(segment)
+                continue
+
+            # Assign this segment to this link and clear any stale steal state
+            with self._lock:
+                segment.link_name = link.name
+                segment.steal_claimed = False
+                segment.steal_requested_at = None
+
             # Download the segment
             self._download_segment(task, segment, nic_ip, link)
-    
+
     def _download_segment(self, task: DownloadTask, segment: DownloadChunk,
                           nic_ip: str, link: LinkStatus):
         """Download a single segment on a specific link with streaming to disk."""
+        attempts = max(1, int(segment.max_retries or 1))
         attempt = 0
-        while attempt < segment.max_retries and not task._cancel_event.is_set():
+        while attempt < attempts and not task._cancel_event.is_set():
             attempt += 1
             segment.status = "downloading" if attempt == 1 else "retrying"
             segment.retry_count = attempt - 1
             logger.info(f"Downloading segment {segment.start_byte}-{segment.end_byte} "
                        f"via {link.name} ({nic_ip}) [attempt {attempt}]")
-            
+
             session = None
             f = None
             try:
                 session = _make_session(nic_ip)
-                
+
                 # Track session for prompt cancellation
                 with self._lock:
                     if not hasattr(task, '_active_sessions'):
                         task._active_sessions = []
                     task._active_sessions.append(session)
-                
+
                 resp = session.get(
                     task.url,
-                    timeout=120,
+                    timeout=(10, 60),
                     headers={"Range": f"bytes={segment.start_byte}-{segment.end_byte}"},
                     stream=True,
                 )
                 resp.raise_for_status()
-                
+
                 # Verify server honored Range request for multi-segment downloads
                 if len(task.chunks) > 1 and resp.status_code != 206:
-                    raise ValueError(
+                    raise PermanentDownloadError(
                         f"Expected 206 Partial Content, got {resp.status_code}"
                     )
-                
+
                 # Open file handle and seek to segment offset
-                f = open(task.save_path, 'r+b')
+                f = open(task.write_path, 'r+b')
                 f.seek(segment.start_byte)
                 downloaded = 0
-                
+
                 stolen_break = False
+                paused_break = False
                 for body_chunk in resp.iter_content(chunk_size=65536):
                     if task._cancel_event.is_set():
                         break
                     f.write(body_chunk)
                     downloaded += len(body_chunk)
                     segment.downloaded_bytes = downloaded
-                    
+                    task._last_byte_ts = time.time()
+
                     # Mid-stream steal check: an idle worker asked us to stop
                     # early so it can take the tail of this segment
                     if (segment.steal_requested_at is not None
@@ -419,55 +605,55 @@ class ParallelDownloader:
                             and downloaded < segment.size):
                         stolen_break = True
                         break
-                
+
+                    # Pause check: keep what we wrote, hand the rest back
+                    if task._pause_event.is_set():
+                        paused_break = True
+                        break
+
                 f.close()
                 f = None
-                
+
                 # Remove session from active list
-                with self._lock:
-                    if session in task._active_sessions:
-                        task._active_sessions.remove(session)
-                session.close()
-                
+                self._drop_session(task, session)
+                session = None
+
                 if task._cancel_event.is_set():
                     segment.status = "cancelled"
                     return
-                
+
                 # Stolen: shrink this segment to what we actually wrote and
                 # return the remainder to the shared pool
                 if stolen_break:
                     self._split_and_requeue(task, segment, downloaded, link)
                     return
-                
+
+                # Paused: same trick — the written prefix counts, the tail
+                # goes back to the pool for whoever resumes.
+                if paused_break:
+                    if downloaded > 0:
+                        self._split_and_requeue(task, segment, downloaded, link,
+                                                reason="paused")
+                    else:
+                        self._requeue_segment(task, segment, "paused", reset=False)
+                    return
+
                 # Verify exact byte count
                 if downloaded == segment.size:
                     segment.status = "complete"
                     logger.info(f"Segment {segment.start_byte}-{segment.end_byte} complete "
                                f"({downloaded} bytes via {link.name})")
-                    
-                    # Update per-link stats
-                    with self._lock:
-                        stats = task._link_stats.get(link.name)
-                        if stats:
-                            stats["bytes_downloaded"] += downloaded
-                            stats["segments_completed"] += 1
-                            now = time.time()
-                            dt = now - stats["last_speed_time"]
-                            if dt > 0:
-                                stats["current_speed"] = (
-                                    (stats["bytes_downloaded"] - stats["last_speed_bytes"]) / dt
-                                )
-                                stats["last_speed_time"] = now
-                                stats["last_speed_bytes"] = stats["bytes_downloaded"]
-                    
+
+                    self._credit_link(task, link.name, downloaded)
+
                     if self._on_chunk_complete:
                         self._on_chunk_complete(segment)
                     return
-                else:
-                    logger.warning(
-                        f"Segment incomplete: got {downloaded}/{segment.size} bytes"
-                    )
-            
+
+                raise TransientDownloadError(
+                    f"Segment incomplete: got {downloaded}/{segment.size} bytes"
+                )
+
             except Exception as e:
                 if f:
                     try:
@@ -475,38 +661,134 @@ class ParallelDownloader:
                     except Exception:
                         pass
                 if session:
-                    with self._lock:
-                        if hasattr(task, '_active_sessions') and session in task._active_sessions:
-                            task._active_sessions.remove(session)
+                    self._drop_session(task, session)
                     try:
                         session.close()
                     except Exception:
                         pass
-                
+
                 if task._cancel_event.is_set():
                     segment.status = "cancelled"
                     return
-                
-                logger.error(f"Segment download failed (attempt {attempt}): {e}")
-                segment.status = "retrying"
-                time.sleep(min(2 ** attempt, 10))
-        
-        # All retries exhausted — requeue for another link to try
-        if not task._cancel_event.is_set():
-            segment.status = "pending"
-            segment.downloaded_bytes = 0
-            segment.steal_requested_at = None
-            segment.steal_claimed = False
-            try:
-                task._segment_queue.put(segment)
-                logger.warning(f"Segment {segment.start_byte}-{segment.end_byte} "
-                             f"failed on {link.name}, requeued for another link")
-            except Exception:
-                # Queue full or task ending — mark as failed
-                segment.status = "failed"
+
+                kind = classify_error(e)
                 logger.error(f"Segment {segment.start_byte}-{segment.end_byte} "
-                             f"could not be requeued")
-    
+                             f"failed on {link.name} ({kind}, attempt "
+                             f"{attempt}/{attempts}): {e}")
+
+                if kind == "permanent":
+                    # No point trying this file on any other link either
+                    with self._lock:
+                        if not task._fatal_error:
+                            task._fatal_error = str(e)
+                    segment.status = "failed"
+                    return
+
+                if self.health_monitor and not self._link_is_usable(task, link.name):
+                    # Our link is the problem — stop hammering it and let the
+                    # worker park until it comes back.
+                    self._requeue_segment(task, segment, f"link {link.name} went down")
+                    return
+
+                if attempt < attempts:
+                    # Interruptible: Cancel must not wait out the backoff
+                    task._cancel_event.wait(min(2 ** attempt, RETRY_BACKOFF_CAP))
+
+        # Retries exhausted on this link — hand off, or give up for good
+        if not task._cancel_event.is_set():
+            self._requeue_segment(task, segment, f"failed on {link.name}")
+
+    # ---------------------------------------------------------------- helpers
+
+    def _drop_session(self, task: DownloadTask, session):
+        """Remove a session from the active list (called under the lock)."""
+        with self._lock:
+            if hasattr(task, '_active_sessions') and session in task._active_sessions:
+                task._active_sessions.remove(session)
+
+    def _credit_link(self, task: DownloadTask, link_name: str, nbytes: int):
+        """Add completed bytes to per-link stats and recompute its speed."""
+        with self._lock:
+            stats = task._link_stats.get(link_name)
+            if not stats:
+                return
+            stats["bytes_downloaded"] += nbytes
+            stats["segments_completed"] += 1
+            now = time.time()
+            dt = now - stats["last_speed_time"]
+            if dt > 0:
+                stats["current_speed"] = (
+                    (stats["bytes_downloaded"] - stats["last_speed_bytes"]) / dt
+                )
+                stats["last_speed_time"] = now
+                stats["last_speed_bytes"] = stats["bytes_downloaded"]
+
+    def _requeue_segment(self, task: DownloadTask, segment: DownloadChunk,
+                         reason: str, reset: bool = True) -> bool:
+        """Return a segment to the shared pool, or fail it for good.
+
+        A segment only gets MAX_SEGMENT_CYCLES hand-offs. Without this cap a
+        permanently failing segment circulates forever and the task never
+        reaches a terminal state.
+        """
+        with self._lock:
+            segment.requeue_count += 1
+            give_up = segment.requeue_count > self.max_segment_cycles
+            if not give_up:
+                segment.status = "pending"
+                if reset:
+                    segment.downloaded_bytes = 0
+                    segment.steal_requested_at = None
+                    segment.steal_claimed = False
+
+        if give_up:
+            segment.status = "failed"
+            logger.error(f"Segment {segment.start_byte}-{segment.end_byte} failed "
+                         f"after {segment.requeue_count} attempts ({reason})")
+            return False
+
+        task._segment_queue.put(segment)
+        logger.warning(f"Segment {segment.start_byte}-{segment.end_byte} requeued "
+                       f"for another link ({reason})")
+        return True
+
+    def _link_is_usable(self, task: DownloadTask, link_name: str) -> bool:
+        """Whether the health monitor still considers this link usable."""
+        if not self.health_monitor:
+            return True
+        try:
+            status = self.health_monitor.get_links().get(link_name)
+        except Exception as e:
+            logger.warning(f"Could not read health state for {link_name}: {e}")
+            return True
+        return bool(status and status.is_usable)
+
+    def _wait_for_link(self, task: DownloadTask, link_name: str) -> bool:
+        """Park a worker until its link is usable again.
+
+        Returns True when the link came back (the caller must re-resolve its
+        IP), False when the download was cancelled or the link stayed dead
+        past the reconnect patience window.
+        """
+        deadline = None
+        while not task._cancel_event.is_set():
+            if task._pause_event.is_set():
+                task._cancel_event.wait(LINK_POLL_INTERVAL)
+                continue
+            if self._link_is_usable(task, link_name) and self._find_nic_ip(link_name):
+                return True
+            now = time.time()
+            if deadline is None:
+                deadline = now + self.reconnect_patience
+                logger.warning(f"Link {link_name} unavailable — waiting up to "
+                               f"{self.reconnect_patience:.0f}s for it to return")
+            if now >= deadline:
+                logger.error(f"Link {link_name} did not return within "
+                             f"{self.reconnect_patience:.0f}s")
+                return False
+            task._cancel_event.wait(LINK_POLL_INTERVAL)
+        return False
+
     def _try_steal_segment(self, task: DownloadTask) -> bool:
         """
         Look for an in-progress segment with the most remaining bytes and
@@ -532,55 +814,48 @@ class ParallelDownloader:
                         f"{victim.start_byte}-{victim.end_byte} "
                         f"(currently {victim.downloaded_bytes}/{victim.size} bytes in)")
             return True
-    
+
     def _split_and_requeue(self, task: DownloadTask, segment: DownloadChunk,
-                           downloaded: int, link: LinkStatus):
+                           downloaded: int, link: LinkStatus, reason: str = "steal"):
         """
-        Victim side of a steal: shrink the segment in place to the bytes that
-        were actually written (it counts as complete), then push the remainder
-        back onto the shared queue for an idle worker to pick up.
+        Victim side of a steal (or a mid-segment pause): shrink the segment in
+        place to the bytes that were actually written (it counts as complete),
+        then push the remainder back onto the shared queue for another worker.
         """
+        remainder = None
         with self._lock:
             actual_end = segment.start_byte + downloaded - 1
             remainder_start = actual_end + 1
             remainder_end = segment.end_byte
-            
+
             # Shrink the victim in place — it "completes" its actually-downloaded portion
             segment.end_byte = actual_end
             segment.status = "complete"
             segment.steal_requested_at = None
-            
-            stats = task._link_stats.get(link.name)
-            if stats:
-                stats["bytes_downloaded"] += downloaded
-                stats["segments_completed"] += 1
-                now = time.time()
-                dt = now - stats["last_speed_time"]
-                if dt > 0:
-                    stats["current_speed"] = (
-                        (stats["bytes_downloaded"] - stats["last_speed_bytes"]) / dt
-                    )
-                    stats["last_speed_time"] = now
-                    stats["last_speed_bytes"] = stats["bytes_downloaded"]
-            
+            segment.steal_claimed = False
+
             remainder = DownloadChunk(
                 start_byte=remainder_start,
                 end_byte=remainder_end,
                 max_retries=self.max_retries,
+                requeue_count=segment.requeue_count,
             )
             task.chunks.append(remainder)
-        
+
+        self._credit_link(task, link.name, downloaded)
+
         task._segment_queue.put(remainder)
-        logger.info(f"Steal complete: {link.name} kept {segment.start_byte}-{actual_end} "
+        logger.info(f"{'Steal' if reason == 'steal' else 'Pause'} complete: "
+                    f"{link.name} kept {segment.start_byte}-{actual_end} "
                     f"({downloaded} bytes), remainder {remainder_start}-{remainder_end} "
                     f"({remainder_end - remainder_start + 1} bytes) returned to pool")
-        
+
         if self._on_chunk_complete:
             try:
                 self._on_chunk_complete(segment)
             except Exception as e:
                 logger.error(f"Chunk-complete callback error: {e}")
-    
+
     def _find_nic_ip(self, link_name: str) -> Optional[str]:
         """Find the IP address for a named link."""
         if self.health_monitor:
@@ -589,85 +864,159 @@ class ParallelDownloader:
                 if link.name == link_name:
                     return link.ip_address
         return None
-    
+
+    def _finalize_file(self, task: DownloadTask):
+        """Move the .part sidecar onto the real destination."""
+        part = getattr(task, '_part_path', None)
+        if not part or part == task.save_path or not os.path.exists(part):
+            return
+        os.replace(part, task.save_path)
+        task._finalized = True
+        logger.info(f"Saved: {task.save_path}")
+
+    def _fail(self, task: DownloadTask, message: str):
+        """Mark the task failed (terminal) and report the reason once."""
+        if task.status in ("failed", "cancelled", "complete"):
+            return
+        task.status = "failed"
+        task.end_time = time.time()
+        # Terminal means the workers have nothing left to do — including any
+        # that are parked waiting for a link to come back.
+        task._cancel_event.set()
+        logger.error(f"Download failed: {message}")
+        self._fire(self._on_error, task, message)
+
+    def _fire(self, callback, *args):
+        """Invoke a callback, never letting it break the engine loop."""
+        if not callback:
+            return
+        try:
+            callback(*args)
+        except Exception as e:
+            logger.error(f"Callback {getattr(callback, '__name__', callback)} error: {e}")
+
+    # ---------------------------------------------------------------- tracker
+
+    def _adopt_returning_links(self, task: DownloadTask,
+                               usable: Optional[List[LinkStatus]] = None):
+        """Give a worker to any usable link that no longer has a live one.
+
+        This is what makes a reconnect count: capacity that comes back in the
+        middle of a download is put to work instead of being ignored until the
+        next download.
+        """
+        workers = getattr(task, "_workers", None)
+        if workers is None or not self.health_monitor:
+            return
+        if usable is None:
+            try:
+                usable = self.health_monitor.get_usable_links()
+            except Exception as e:
+                logger.warning(f"Link adoption check failed: {e}")
+                return
+        for link in usable:
+            worker = workers.get(link.name)
+            if worker is not None and worker.is_alive():
+                continue
+            if getattr(task, "_fatal_error", None) or task._cancel_event.is_set():
+                return
+            logger.info(f"Adopting link {link.name} ({link.ip_address}) mid-download")
+            self._spawn_worker(task, link)
+
     def _track_progress(self, task: DownloadTask, links: List[LinkStatus]):
         """Track overall download progress and detect completion/failure."""
         check_interval = 0.5
-        
+
         while not task._cancel_event.is_set():
             time.sleep(check_interval)
-            
+            now = time.time()
+
+            usable = None
+            if self.health_monitor:
+                try:
+                    usable = self.health_monitor.get_usable_links()
+                except Exception as e:
+                    logger.warning(f"Could not read link health: {e}")
+                if usable:
+                    task._last_usable_ts = now
+            self._adopt_returning_links(task, usable)
+
             with self._lock:
                 task.total_downloaded = sum(
                     chunk.downloaded_bytes for chunk in task.chunks
                     if chunk.status == "complete"
                 )
-                
+
                 elapsed = task.elapsed_time
                 if elapsed > 0:
                     task.combined_throughput = task.total_downloaded / elapsed
-                
+
                 complete_count = sum(1 for c in task.chunks if c.is_complete)
                 failed_count = sum(1 for c in task.chunks if c.is_failed)
                 cancelled_count = sum(1 for c in task.chunks if c.status == "cancelled")
-                
+                total_chunks = len(task.chunks)
+
+                fatal = getattr(task, "_fatal_error", None)
+
                 # All segments complete
-                if complete_count == len(task.chunks):
+                if complete_count == total_chunks:
                     # Final size verification
-                    actual_size = os.path.getsize(task.save_path)
+                    actual_size = os.path.getsize(task.write_path)
                     if actual_size != task.total_size:
-                        task.status = "failed"
-                        task.end_time = time.time()
                         logger.error(
                             f"Size mismatch: expected {task.total_size}, got {actual_size}"
                         )
-                        if self._on_error:
-                            self._on_error(task, f"Incomplete: {actual_size}/{task.total_size}")
+                        self._fail(task, f"Incomplete: {actual_size}/{task.total_size}")
                         return
-                    
+
+                    self._finalize_file(task)
                     task.status = "complete"
                     task.end_time = time.time()
+                    task._cancel_event.set()   # release parked/idle workers
                     logger.info(f"Download complete: {task.save_path}")
-                    if self._on_complete:
-                        self._on_complete(task)
+                    self._fire(self._on_complete, task)
                     return
-                
+
+                # A permanent server error: stop everything and report it
+                if fatal:
+                    for chunk in task.chunks:
+                        if chunk.status in ("pending", "downloading", "retrying"):
+                            chunk.status = "failed"
+                    self._fail(task, fatal)
+                    return
+
                 # All done (complete + failed)
-                if complete_count + failed_count == len(task.chunks):
+                if complete_count + failed_count == total_chunks:
                     if failed_count > 0:
-                        task.status = "failed"
-                        task.end_time = time.time()
-                        logger.error(f"Download failed: {failed_count} segments could not complete")
-                        if self._on_error:
-                            self._on_error(task, f"{failed_count} segments failed")
+                        self._fail(task, f"{failed_count} segments could not complete")
                     return
-                
+
                 # All cancelled
-                if cancelled_count + failed_count == len(task.chunks):
+                if cancelled_count + failed_count == total_chunks:
                     task.status = "cancelled"
                     task.end_time = time.time()
-                    if self._on_cancelled:
-                        self._on_cancelled(task)
+                    self._fire(self._on_cancelled, task)
                     return
-                
-                # Paused — don't fire error, just wait
-                if task.status == "paused":
-                    # Workers are sleeping; just keep updating progress
-                    pass
-                
-                # Check if all workers exited but queue still has segments
-                worker_threads = [t for t in task._threads if "worker-" in t.name]
-                if (worker_threads and 
-                    all(not t.is_alive() for t in worker_threads) and
-                    not task._segment_queue.empty()):
-                    remaining = task._segment_queue.qsize()
-                    task.status = "failed"
-                    task.end_time = time.time()
-                    logger.error(f"All links failed — {remaining} segments remain")
-                    if self._on_error:
-                        self._on_error(task, "All links failed — no workers remain")
-                    return
-            
+
+                # Paused — workers are waiting, so absence of progress is normal
+                if task.status != "paused":
+                    if now - getattr(task, "_last_byte_ts", now) > self.stall_timeout:
+                        self._fail(task, f"No progress for "
+                                         f"{self.stall_timeout:.0f}s — aborting")
+                        return
+                    if (self.health_monitor and
+                            now - getattr(task, "_last_usable_ts", now) > self.reconnect_patience):
+                        self._fail(task, "All network connections were lost")
+                        return
+
+                    # All workers gone but work remains
+                    worker_threads = [t for t in task._threads if "worker-" in t.name]
+                    if (worker_threads and
+                        all(not t.is_alive() for t in worker_threads) and
+                        not task._segment_queue.empty()):
+                        self._fail(task, "All links failed — no workers remain")
+                        return
+
             if self._on_progress:
                 try:
                     self._on_progress(task)
@@ -680,12 +1029,12 @@ def test_downloader():
     print("=" * 60)
     print("LinkFusion - Parallel Downloader Test")
     print("=" * 60)
-    
+
     monitor = HealthMonitor()
     monitor.discover_and_init()
-    
+
     downloader = ParallelDownloader(health_monitor=monitor)
-    
+
     def on_progress(t):
         bar_len = 40
         filled = int(bar_len * t.progress)
@@ -693,7 +1042,7 @@ def test_downloader():
         throughput = f"{t.combined_throughput / 1024 / 1024:.2f} MB/s"
         eta = f"{t.eta:.0f}s" if t.eta > 0 else "--"
         print(f"\r[{bar}] {t.progress*100:.1f}% | {throughput} | ETA: {eta}", end="", flush=True)
-    
+
     def on_complete(t):
         print(f"\n\nDownload complete!")
         print(f"  File: {t.save_path}")
@@ -701,7 +1050,7 @@ def test_downloader():
         print(f"  Time: {t.elapsed_time:.1f}s")
         print(f"  Avg Speed: {t.combined_throughput / 1024 / 1024:.2f} MB/s")
         print(f"  Segments: {len(t.chunks)}")
-        
+
         # Per-link stats
         if hasattr(t, '_link_stats'):
             print("  Per-link breakdown:")
@@ -709,14 +1058,14 @@ def test_downloader():
                 mb = stats["bytes_downloaded"] / 1024 / 1024
                 segs = stats["segments_completed"]
                 print(f"    {name}: {mb:.1f} MB ({segs} segments)")
-    
+
     def on_error(t, error):
         print(f"\n\nDownload failed: {error}")
-    
+
     downloader.on_progress(on_progress)
     downloader.on_complete(on_complete)
     downloader.on_error(on_error)
-    
+
     # Count work-steal events from the logs (Task 4.2)
     steal_events = {"requesting": 0, "complete": 0}
     class _StealCounter(logging.Handler):
@@ -728,28 +1077,28 @@ def test_downloader():
                 steal_events["complete"] += 1
     _counter = _StealCounter()
     logging.getLogger(__name__).addHandler(_counter)
-    
+
     # 20MB: large enough for live work-stealing to have room to trigger
     test_url = "https://speed.cloudflare.com/__down?bytes=20971520"
-    save_path = "D:/pi_project/LinkFusion/test_download.bin"
-    
+    save_path = os.path.join(tempfile.gettempdir(), "linkfusion_download_test.bin")
+
     print(f"\nDownloading: {test_url}")
     print(f"Saving to: {save_path}\n")
-    
+
     task = downloader.create_task(test_url, save_path)
     downloader.run(task)
-    
+
     while hasattr(task, '_threads') and any(t.is_alive() for t in task._threads):
         time.sleep(0.5)
-    
+
     logging.getLogger(__name__).removeHandler(_counter)
     print(f"\nWork-stealing: {steal_events['requesting']} steal requests, "
           f"{steal_events['complete']} steals completed")
-    
+
     if os.path.exists(save_path):
         os.remove(save_path)
         print("\nTest file cleaned up.")
-    
+
     print("\n" + "=" * 60)
     print("Downloader test complete")
     print("=" * 60)

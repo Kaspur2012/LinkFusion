@@ -24,6 +24,17 @@ from linkfusion.nic import SocketBinder
 
 logger = logging.getLogger(__name__)
 
+# Connection lifetimes for the SOCKS5 proxy.
+# The handshake must not be able to hold a thread hostage, but once a tunnel is
+# up an idle connection is normal (keep-alive, a paused browser tab) and must
+# NOT be torn down after a few seconds. The idle timeout exists only so that a
+# half-open connection — a client that vanished without FIN — cannot leak a
+# thread and two sockets forever.
+HANDSHAKE_TIMEOUT = 10.0
+CONNECT_TIMEOUT = 10.0
+IDLE_TIMEOUT = 300.0
+BRIDGE_JOIN_TIMEOUT = 5.0
+
 
 @dataclass
 class FlowRule:
@@ -73,6 +84,7 @@ class LoadBalancer:
         self._auto_balance = True
         self._balance_interval = 30
         self._running = False
+        self._stop_event = threading.Event()
         self._balance_thread: Optional[threading.Thread] = None
     
     def on_flow_assigned(self, callback: Callable):
@@ -83,15 +95,21 @@ class LoadBalancer:
     
     def start(self):
         self._running = True
+        self._stop_event.clear()
         if self._auto_balance and self.health_monitor:
-            self._balance_thread = threading.Thread(target=self._balance_loop, daemon=True)
+            self._balance_thread = threading.Thread(target=self._balance_loop, daemon=True,
+                                                    name="load-balancer")
             self._balance_thread.start()
         logger.info("Load balancer started")
     
     def stop(self):
+        """Stop the balancer. Returns as soon as the loop wakes up — it sleeps
+        on an Event, so closing the window no longer waits out the interval."""
         self._running = False
+        self._stop_event.set()
         if self._balance_thread:
             self._balance_thread.join(timeout=5)
+            self._balance_thread = None
         logger.info("Load balancer stopped")
     
     def assign_flow(self, src_ip: str, src_port: int, dst_ip: str,
@@ -175,7 +193,10 @@ class LoadBalancer:
         if self.health_monitor:
             links = self.health_monitor.get_links()
             link = links.get(link_name)
-            return link.is_usable if link else True
+            # An interface the monitor no longer knows about is gone — treat it
+            # as down, otherwise a sticky rule pointing at a disappeared NIC is
+            # reused forever (loopback source ports get recycled constantly).
+            return link.is_usable if link else False
         return True
     
     def _select_link(self, links: List[LinkStatus]) -> str:
@@ -205,22 +226,50 @@ class LoadBalancer:
         return links[0].name
     
     def _balance_loop(self):
-        """Periodically check for failed links and reassign flows."""
+        """Periodically re-point flows whose link has gone away.
+
+        Note the honest limit: re-assigning a rule only affects connections
+        that ask for a link again. A TCP socket already established on a dead
+        link cannot be migrated — the application has to reconnect, at which
+        point it gets the new assignment.
+
+        Sleeps on an Event so stop() does not have to wait for the interval.
+        """
         while self._running:
-            time.sleep(self._balance_interval)
+            if self._stop_event.wait(self._balance_interval):
+                break
             if not self.health_monitor:
                 continue
-            
+
             links = self.health_monitor.get_links()
+            stale = []
             with self._lock:
                 for flow_key, rule in list(self._rules.items()):
                     link = links.get(rule.assigned_link)
-                    if not link or not link.is_usable:
-                        available = self.health_monitor.get_usable_links()
-                        if available:
-                            logger.info(f"Reassigning flow {flow_key} from "
-                                       f"{rule.assigned_link} (down) to {available[0].name}")
-                            rule.assigned_link = available[0].name
+                    if link is None or not link.is_usable:
+                        stale.append(flow_key)
+
+            if not stale:
+                continue
+
+            available = self.health_monitor.get_usable_links()
+            if not available:
+                logger.warning(f"{len(stale)} flow(s) are on down links and no "
+                               f"link is usable — keeping their assignments")
+                continue
+
+            with self._lock:
+                for flow_key in stale:
+                    rule = self._rules.get(flow_key)
+                    if rule is None:
+                        continue
+                    new_link = self._select_link(available)
+                    if not new_link or new_link == rule.assigned_link:
+                        continue
+                    logger.info(f"Reassigning flow {flow_key} from "
+                                f"{rule.assigned_link} (down) to {new_link}")
+                    rule.assigned_link = new_link
+                    rule.assigned_time = time.time()
 
 
 class SOCKS5Proxy:
@@ -324,8 +373,8 @@ class SOCKS5Proxy:
         while self._running:
             try:
                 client_sock, addr = self._server_socket.accept()
-                # Set timeout so stalled clients don't tie up threads forever
-                client_sock.settimeout(10)
+                # Handshake deadline only — see the note on IDLE_TIMEOUT
+                client_sock.settimeout(HANDSHAKE_TIMEOUT)
                 t = threading.Thread(target=self._handle_client, args=(client_sock, addr), daemon=True)
                 t.start()
             except socket.timeout:
@@ -339,7 +388,8 @@ class SOCKS5Proxy:
         """Handle a single SOCKS5 client connection."""
         logger.debug(f"Client connected from {addr}")
         upstream_sock = None
-        
+        flow = None
+
         try:
             # Step 1: Version/method negotiation
             version, methods = self._read_handshake(client_sock)
@@ -379,6 +429,7 @@ class SOCKS5Proxy:
             
             # Step 4: Get source info for load balancing
             src_ip, src_port = client_sock.getpeername()
+            flow = (src_ip, src_port, dst_ip, dst_port, "tcp")
             
             # Step 5: Ask load balancer to pick a NIC
             link_name = self.lb.assign_flow(src_ip, src_port, dst_ip, dst_port, "tcp")
@@ -394,9 +445,16 @@ class SOCKS5Proxy:
                            f"(no specific NIC)")
                 upstream_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             
-            upstream_sock.settimeout(10)
+            upstream_sock.settimeout(CONNECT_TIMEOUT)
             upstream_sock.connect((dst_ip, dst_port))
-            upstream_sock.settimeout(None)  # Back to blocking for data transfer
+            
+            # The tunnel is established and the handshake deadlines are over.
+            # An idle tunnel is normal (keep-alive, a tab the user stopped
+            # looking at), so both legs get the long idle timeout instead of
+            # the client leg keeping its 10s handshake deadline — which used to
+            # kill every connection that went quiet for 10 seconds.
+            client_sock.settimeout(IDLE_TIMEOUT)
+            upstream_sock.settimeout(IDLE_TIMEOUT)
             
             # Track active connection for clean shutdown
             with self._clients_lock:
@@ -415,6 +473,15 @@ class SOCKS5Proxy:
             # Remove from active set
             with self._clients_lock:
                 self._active_clients.discard((client_sock, upstream_sock))
+            
+            # This 5-tuple is finished. Without dropping the rule the table
+            # grows for the life of the process, and a recycled loopback source
+            # port would inherit a stale assignment (possibly a dead NIC).
+            if flow:
+                try:
+                    self.lb.remove_flow(*flow)
+                except Exception as e:
+                    logger.debug(f"Could not drop flow rule: {e}")
             
             for sock in [client_sock, upstream_sock]:
                 if sock:
@@ -466,9 +533,14 @@ class SOCKS5Proxy:
         sock.sendall(bytes([self.SOCKS5_VERSION, reply, 0x00, atyp]) + addr_bytes + port_bytes)
     
     def _bridge(self, client_sock: socket.socket, upstream_sock: socket.socket):
-        """Bridge data between client and upstream sockets."""
+        """Bridge data between client and upstream sockets.
+
+        When one direction ends, the other has to be released too: a thread
+        blocked in recv() on the surviving leg would otherwise keep this
+        handler thread and both sockets pinned until the idle timeout expired.
+        """
         stop_event = threading.Event()
-        
+
         def forward(src, dst, name):
             try:
                 while not stop_event.is_set():
@@ -476,17 +548,35 @@ class SOCKS5Proxy:
                     if not data:
                         break
                     dst.sendall(data)
+            except socket.timeout:
+                logger.info(f"{name}: no traffic for {IDLE_TIMEOUT:.0f}s, closing tunnel")
             except Exception as e:
                 logger.debug(f"{name} forward error: {e}")
             finally:
                 stop_event.set()
-        
+                # Unblock the recv() waiting on the other leg.
+                self._shutdown_pair(client_sock, upstream_sock)
+
         t1 = threading.Thread(target=forward, args=(client_sock, upstream_sock, "C->U"), daemon=True)
         t2 = threading.Thread(target=forward, args=(upstream_sock, client_sock, "U->C"), daemon=True)
         t1.start()
         t2.start()
-        t1.join()
-        t2.join()
+        try:
+            t1.join()
+            t2.join(timeout=BRIDGE_JOIN_TIMEOUT)
+        finally:
+            self._shutdown_pair(client_sock, upstream_sock)
+
+    @staticmethod
+    def _shutdown_pair(*socks: socket.socket):
+        """Half-close both legs so any blocked recv()/sendall() returns."""
+        for sock in socks:
+            if sock is None:
+                continue
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
     
     def _find_nic_ip(self, link_name: str) -> Optional[str]:
         """Find the IP for a named link."""
