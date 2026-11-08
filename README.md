@@ -8,6 +8,7 @@ A Windows application that combines multiple internet connections for faster agg
 - **Live Work-Stealing** — Segments sit in a shared queue and each link runs one worker that pulls the next segment, so faster links naturally finish more work; idle workers can steal the tail of a slow in-progress segment.
 - **SOCKS5 Proxy Load Balancer** — Local SOCKS5 proxy that distributes client connections across available NICs. Point browsers/apps at `127.0.0.1:1080` for balanced traffic.
 - **Live Interface Monitoring** — Real-time latency, packet loss (sliding window), and estimated throughput per interface.
+- **Per-Link Download Status** — The per-link table reports what each connection is doing now: `active`, `idle`, `stalled` (working, nothing moving), `unstable`, `down`, `done`. Bytes and speed are credited as they arrive, and drop to zero on their own when a link stops.
 - **Load-Aware Assignment** — The downloader self-balances through the segment queue; the proxy scores each link by measured throughput, latency, and current flow count.
 - **Automatic Failover** — Failed segments are retried and handed off to other links (with a bounded number of hand-offs so a task always terminates); a link that goes down parks its worker and is re-adopted mid-download when it comes back.
 

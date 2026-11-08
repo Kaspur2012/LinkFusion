@@ -397,6 +397,7 @@ class GuiQueueTest(unittest.TestCase):
         self.panel = DownloadPanel(self.downloader)
 
     def tearDown(self):
+        _Handler.delay = 0.0
         self.panel._stop_event.set()
         self.panel._generation += 1
         self.server.stop()
@@ -463,6 +464,46 @@ class GuiQueueTest(unittest.TestCase):
         self.assertEqual(self.panel.progress_bar.value(), 100)
         # A single-item queue still reports through the completion dialog.
         self.assertIn("Download Complete", shown)
+
+    def _row_status(self, name):
+        table = self.panel.chunk_table
+        for i in range(table.rowCount()):
+            item = table.item(i, 0)
+            if item and item.text() == name:
+                return table.item(i, 5).text()
+        return None
+
+    def test_a_link_that_drops_mid_download_stops_reading_active(self):
+        """Two connections, one unplugged: the panel said both were working.
+
+        The status column used to answer 'has this link finished a segment
+        ever', which stays true long after the adapter is gone. This drives
+        the real engine, the real server and the real table, and pulls a link
+        out from under a download in progress.
+        """
+        self._stub_dialogs()
+        _Handler.delay = 0.5            # a segment takes about half a second
+        monitor = self.downloader.health_monitor
+        self.panel.url_input.setText(self.server.url)
+        self.panel.output_path.setText(self.save_path)
+
+        self._click("Add to queue")
+        self._click("Start")
+
+        self._wait(lambda: (self._row_status("Link0") == "active"
+                            and self._row_status("Link1") == "active"),
+                   "both links to be listed as active", timeout=20)
+
+        monitor._links["Link1"].state = LinkState.DOWN
+        self._wait(lambda: self._row_status("Link1") == "down",
+                   "the dropped link to stop reading active", timeout=15)
+
+        # The surviving link carries the download, and the file is intact
+        self._wait(lambda: not self.panel._queue_running, "the queue to finish")
+        item = self.panel._queue_items[0]
+        self.assertEqual(item.status, QueueItem.FINISHED, item.error)
+        with open(self.save_path, "rb") as fh:
+            self.assertEqual(fh.read(), BODY)
 
 
 if __name__ == "__main__":

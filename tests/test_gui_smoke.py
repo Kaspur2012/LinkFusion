@@ -381,6 +381,115 @@ class DownloadPanelTest(unittest.TestCase):
         self.assertEqual(self.panel.progress_bar.value(), 0)
 
 
+class LinkStatusTableTest(unittest.TestCase):
+    """The per-link table has to describe now, not the start of the download.
+
+    It used to read "active" from "this link completed a segment at some
+    point", so when one of two connections dropped its row went on saying
+    active at the speed it had died at.
+    """
+
+    def setUp(self):
+        self.downloader = FakeDownloader()
+        self.downloader.health_monitor = None
+        self.panel = DownloadPanel(self.downloader)
+
+    def _links(self, *specs):
+        """specs: ("L1", LinkState.UP) as the health monitor currently sees them."""
+        links = {name: LinkStatus(name=name, ip_address=f"10.0.0.{i + 1}", state=state)
+                 for i, (name, state) in enumerate(specs)}
+        self.downloader.health_monitor = types.SimpleNamespace(
+            get_links=lambda: dict(links))
+
+    def _task(self, *specs):
+        """specs: name -> (worker state, seconds since its last byte)."""
+        now = time.time()
+        task = types.SimpleNamespace(total_downloaded=0, chunks=[])
+        task._link_stats = {}
+        for name, (state, quiet) in specs:
+            task._link_stats[name] = {
+                "bytes_downloaded": 8 * 1024 * 1024,
+                "segments_completed": 7,          # it really did do work, once
+                "current_speed": 4 * 1024 * 1024,
+                "last_speed_time": now,
+                "last_speed_bytes": 0,
+                "state": state,
+                "last_byte_ts": now - quiet if quiet is not None else 0.0,
+            }
+            task.total_downloaded += 8 * 1024 * 1024
+        return task
+
+    def _row(self, name):
+        table = self.panel.chunk_table
+        for i in range(table.rowCount()):
+            if table.item(i, 0).text() == name:
+                return [table.item(i, col).text() for col in range(6)]
+        self.fail(f"no row for {name}")
+
+    def test_a_link_that_went_down_stops_reading_active(self):
+        self._links(("L1", LinkState.UP), ("L2", LinkState.DOWN))
+        task = self._task(("L1", ("downloading", 0.0)), ("L2", ("parked", 0.0)))
+
+        self.panel._update_chunk_table(task)
+
+        self.assertEqual(self._row("L1")[5], "active")
+        self.assertEqual(self._row("L1")[4], "4.0 MB/s")
+        self.assertEqual(self._row("L2")[5], "down",
+                         "a disconnected link still looked like it was working")
+        self.assertEqual(self._row("L2")[4], "0.0 MB/s",
+                         "a link that is gone still advertised a speed")
+
+    def test_the_monitor_can_call_a_link_down_before_the_worker_does(self):
+        """A worker notices within its poll interval; the row should not wait."""
+        self._links(("L1", LinkState.UP), ("L2", LinkState.DOWN))
+        task = self._task(("L1", ("downloading", 0.0)), ("L2", ("downloading", 0.0)))
+
+        self.panel._update_chunk_table(task)
+
+        self.assertEqual(self._row("L2")[5], "down")
+
+    def test_a_link_moving_nothing_is_stalled_and_not_advertising_a_speed(self):
+        self._links(("L1", LinkState.UP))
+        task = self._task(("L1", ("downloading", 30.0)))
+
+        self.panel._update_chunk_table(task)
+
+        row = self._row("L1")
+        self.assertEqual(row[5], "stalled")
+        self.assertEqual(row[4], "0.0 MB/s", "it kept advertising its old speed")
+
+    def test_an_up_link_with_nothing_to_do_is_idle(self):
+        self._links(("L1", LinkState.UP))
+        task = self._task(("L1", ("idle", 3.0)))
+
+        self.panel._update_chunk_table(task)
+
+        row = self._row("L1")
+        self.assertEqual(row[5], "idle")
+        self.assertEqual(row[4], "0.0 MB/s", "it is not transferring anything")
+
+    def test_a_segment_that_died_for_good_shows_on_its_link(self):
+        self._links(("L1", LinkState.UP))
+        task = self._task(("L1", ("downloading", 0.0)))
+        task.chunks = [types.SimpleNamespace(link_name="L1", is_failed=True)]
+
+        self.panel._update_chunk_table(task)
+
+        self.assertEqual(self._row("L1")[5], "failed")
+
+    def test_a_monitor_that_raises_does_not_take_the_tick_with_it(self):
+        class Grumpy:
+            def get_links(self):
+                raise RuntimeError("monitor is having a bad day")
+
+        self.downloader.health_monitor = Grumpy()
+        task = self._task(("L1", ("downloading", 0.0)))
+
+        self.panel._update_chunk_table(task)
+
+        self.assertEqual(self._row("L1")[5], "active")
+
+
 class QueueWorkerTest(unittest.TestCase):
     """The worker thread must always end, whatever an item throws."""
 

@@ -30,7 +30,10 @@ from PyQt6.QtGui import QFont, QColor, QPainter, QPainterPath
 
 from linkfusion.models import LinkStatus, LinkState, DownloadTask, DownloadChunk
 from linkfusion.health import HealthMonitor
-from linkfusion.downloader import ParallelDownloader
+from linkfusion.downloader import (
+    ParallelDownloader,
+    LINK_DOWNLOADING, LINK_IDLE, LINK_PARKED, LINK_DONE, LINK_STOPPED,
+)
 from linkfusion.balancer import LoadBalancer, SOCKS5Proxy
 
 logger = logging.getLogger(__name__)
@@ -38,6 +41,11 @@ logger = logging.getLogger(__name__)
 # Statuses the downloader reports when a task is over, good or bad. Anything
 # else means somebody is still working, and the queue must not move on.
 TERMINAL_TASK_STATUSES = ("complete", "failed", "cancelled")
+
+# How long a link may move no bytes at all and still be called active. Longer
+# than a 16 MB segment boundary on a slow line and longer than the 0.5 s
+# reporting tick, shorter than a dead socket going unnoticed.
+LINK_STALL_SECONDS = 5.0
 
 LOG_FILENAME = "linkfusion.log"
 LOG_MAX_BYTES = 1 * 1024 * 1024
@@ -1141,42 +1149,94 @@ class DownloadPanel(QWidget):
         QMessageBox.critical(self, "Download Failed", error)
     
     def _update_chunk_table(self, task: DownloadTask):
-        """Show per-link aggregate stats instead of individual segments."""
+        """Show per-link aggregate stats instead of individual segments.
+
+        The status column has to be about now, not about the start of the
+        download: a link that went away two minutes ago is not active just
+        because it did a segment at the beginning. So each row reads what this
+        download's worker published about itself, and what the health monitor
+        currently thinks of that adapter. Speed only shows on a row that can
+        still be moving: it falls to zero once nothing has arrived for
+        LINK_STALL_SECONDS, and stays at zero on a link that is down, parked
+        or finished.
+        """
         link_stats = getattr(task, '_link_stats', {})
         if not link_stats:
             return
-        
+
+        monitor = getattr(self.downloader, 'health_monitor', None)
+        try:
+            health = monitor.get_links() if monitor else {}
+        except Exception as e:
+            logger.warning(f"Could not read link health for the table: {e}")
+            health = {}
+
+        now = time.time()
+        total_bytes = sum(s["bytes_downloaded"] for s in link_stats.values())
+
         # Build per-link rows
         rows = []
         for name, stats in link_stats.items():
             segs = stats["segments_completed"]
             mb = stats["bytes_downloaded"] / 1024 / 1024
-            speed = stats["current_speed"] / 1024 / 1024  # MB/s
-            pct = (stats["bytes_downloaded"] / task.total_downloaded * 100
-                   if task.total_downloaded else 0)
-            
-            # Determine link status
-            active = any(c.link_name == name and c.status == "downloading" for c in task.chunks)
-            has_failed = any(c.link_name == name and c.is_failed for c in task.chunks)
-            status = "failed" if has_failed else ("active" if (active or segs > 0) else "idle")
-            
+            pct = (stats["bytes_downloaded"] / total_bytes * 100) if total_bytes else 0
+
+            moved_at = stats.get("last_byte_ts") or 0.0
+            stalled = 0.0 < moved_at < now - LINK_STALL_SECONDS
+
+            link = health.get(name)
+            state = stats.get("state", LINK_DOWNLOADING)
+            if link is not None and link.state is LinkState.DOWN:
+                # Gone at the adapter level, whatever this download last saw.
+                status = "down"
+            elif link is not None and link.state is LinkState.DEGRADED:
+                status = "unstable"
+            elif state == LINK_PARKED:
+                status = "down"       # this download gave up on it
+            elif state == LINK_DONE:
+                status = "done"
+            elif state == LINK_STOPPED:
+                status = "stopped"
+            elif any(c.link_name == name and c.is_failed for c in task.chunks):
+                status = "failed"
+            elif state == LINK_IDLE:
+                # Up and ready; the queue just has nothing for it right now.
+                status = "idle"
+            elif stalled:
+                status = "stalled"    # says it is working, has moved nothing
+            elif state == LINK_DOWNLOADING:
+                status = "active"
+            else:
+                status = "idle"
+
+            # A speed is only worth showing on a row that can still be moving
+            # bytes. Nothing makes a table read like a snapshot more surely
+            # than a connection that went away five seconds ago still reporting
+            # megabytes a second.
+            moving = status in ("active", "unstable")
+            speed = (stats["current_speed"] / 1024 / 1024) if moving else 0.0
+
             rows.append((name, segs, mb, pct, speed, status))
-        
+
         if self.chunk_table.rowCount() != len(rows):
             self.chunk_table.setRowCount(len(rows))
-        
+
         for i, (name, segs, mb, pct, speed, status) in enumerate(rows):
             self.chunk_table.setItem(i, 0, QTableWidgetItem(name))
             self.chunk_table.setItem(i, 1, QTableWidgetItem(str(segs)))
             self.chunk_table.setItem(i, 2, QTableWidgetItem(f"{mb:.1f} MB"))
             self.chunk_table.setItem(i, 3, QTableWidgetItem(f"{pct:.1f}%"))
             self.chunk_table.setItem(i, 4, QTableWidgetItem(f"{speed:.1f} MB/s"))
-            
+
             status_item = QTableWidgetItem(status)
             if status == "active":
                 status_item.setForeground(QColor(76, 175, 80))
-            elif status == "failed":
+            elif status in ("failed", "down"):
                 status_item.setForeground(QColor(244, 67, 54))
+            elif status in ("stalled", "unstable"):
+                status_item.setForeground(QColor(255, 152, 0))
+            elif status == "done":
+                status_item.setForeground(QColor(120, 144, 156))
             self.chunk_table.setItem(i, 5, status_item)
 
 
