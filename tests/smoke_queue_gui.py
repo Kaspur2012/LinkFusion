@@ -1,13 +1,17 @@
-import sys, time, logging, threading, os
+import sys, time, logging, threading, os, shutil, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 logging.basicConfig(level=logging.WARNING)
 from PyQt6.QtWidgets import QApplication
+from linkfusion import session
 from linkfusion.gui.main_window import DownloadPanel, QueueItem, MainWindow
 
 app = QApplication(sys.argv)
 
 # --- 1. UI construction (full MainWindow) ---
-w = MainWindow()
+# A scratch folder for the saved queue: the panel remembers the list between
+# runs now, and this script has no business editing the real one.
+_store_dir = tempfile.mkdtemp(prefix="lf-smoke-")
+w = MainWindow(store=session.Store(folder=_store_dir))
 p = w.download_panel
 print('MainWindow built OK', flush=True)
 
@@ -118,6 +122,7 @@ print('item states:', [(i.display_name, i.status) for i in p._queue_items], flus
 assert fd.results == ['https://ex.com/b.zip', 'https://ex.com/c.zip'], 'wrong order'
 assert all(i.status == QueueItem.FINISHED for i in p._queue_items)
 print('ALL QUEUE TESTS PASSED', flush=True)
+shutil.rmtree(_store_dir, ignore_errors=True)
 
 # NOTE: appended helpers must be defined before FakeTask is used above —
 # patch FakeTask fields used by _on_progress/_update_chunk_table

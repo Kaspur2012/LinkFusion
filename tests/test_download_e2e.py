@@ -36,6 +36,7 @@ import linkfusion.downloader as dl_module  # noqa: E402
 from linkfusion.downloader import PART_SUFFIX, ParallelDownloader  # noqa: E402
 from linkfusion.gui.main_window import DownloadPanel, QueueItem  # noqa: E402
 from linkfusion.models import LinkState, LinkStatus  # noqa: E402
+from linkfusion.session import DownloadRecord, STATE_SUFFIX, Store, part_path_for  # noqa: E402
 
 SIZE = 1024 * 1024          # 1 MiB body
 SEGMENT = 128 * 1024        # -> 8 segments
@@ -55,6 +56,7 @@ class _Handler(BaseHTTPRequestHandler):
     range_requests = 0
     head_requests = 0
     dropped = 0
+    served = []                # every range the server actually answered
 
     @classmethod
     def reset(cls):
@@ -65,6 +67,7 @@ class _Handler(BaseHTTPRequestHandler):
         cls.range_requests = 0
         cls.head_requests = 0
         cls.dropped = 0
+        cls.served = []
 
     def log_message(self, fmt, *args):
         pass  # keep the test output readable
@@ -103,6 +106,9 @@ class _Handler(BaseHTTPRequestHandler):
             type(self).inflight += 1
             type(self).max_inflight = max(type(self).max_inflight,
                                           type(self).inflight)
+            # What the client asked for and the server agreed to answer: the
+            # resume tests read this to prove a range was never asked twice.
+            type(self).served.append((rng[0], rng[1]))
         try:
             self.send_response(206)
             self.send_header("Content-Length", str(rng[1] - rng[0] + 1))
@@ -176,6 +182,27 @@ def make_monitor(count=2):
                         state=LinkState.UP, est_throughput=50_000_000)
              for i in range(count)]
     return _Monitor(links)
+
+
+def record_dialogs(test):
+    """A modal dialog pumps a nested event loop the test never drives, so in an
+    offscreen run it is indistinguishable from a hang. Record the titles
+    instead of showing them."""
+    shown = []
+
+    def record(parent, title, text, *args, **kwargs):
+        shown.append(title)
+        return None
+
+    patcher = mock.patch.object(mw, "QMessageBox", types.SimpleNamespace(
+        information=record,
+        warning=record,
+        question=record,
+        critical=record,
+    ))
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return shown
 
 
 class DownloadEndToEndTest(unittest.TestCase):
@@ -324,8 +351,8 @@ class DownloadEndToEndTest(unittest.TestCase):
         self.assertTrue(os.path.exists(self.save_path))
         self.assertEqual(os.path.getsize(self.save_path), SIZE,
                          "a file that grew as segments landed ended the wrong length")
-        leftovers = [n for n in os.listdir(self.dir) if ".linkfusion.part" in n]
-        self.assertEqual(leftovers, [], f"sidecar left behind: {leftovers}")
+        leftovers = [n for n in os.listdir(self.dir) if ".linkfusion" in n]
+        self.assertEqual(leftovers, [], f"sidecars left behind: {leftovers}")
         self.assertTrue(getattr(task, "_finalized", False))
 
     def test_server_without_range_support_falls_back(self):
@@ -373,6 +400,161 @@ class DownloadEndToEndTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.save_path))
 
 
+class ResumeEndToEndTest(unittest.TestCase):
+    """Stop a download, throw away the process, start it again.
+
+    Two things have to be true and both are easy to get half right: the bytes
+    already on disk must not be asked for a second time, and everything else
+    must be. The first alone is not enough — a record that skips a range the
+    file does not really hold produces a finished file that is quietly wrong,
+    and nobody is going to read 96 GB end to end to find out. So each test here
+    checks the ranges the server was asked for *and* compares the reassembled
+    file with the original.
+    """
+
+    def setUp(self):
+        self.server = _Server()
+        self.dir = tempfile.mkdtemp(prefix="lf-resume-")
+        self.save_path = os.path.join(self.dir, "out.bin")
+
+    def tearDown(self):
+        self.server.stop()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _downloader(self):
+        # A fresh object per run: the only thing a restarted program has in
+        # common with the one that stopped is the two files on disk.
+        return ParallelDownloader(health_monitor=make_monitor(2),
+                                  segment_size=SEGMENT,
+                                  idle_poll_interval=0.05,
+                                  stall_timeout=30.0)
+
+    def _stop_after_first_segments(self, finished=2):
+        """Download a little, then stop the way closing the program stops it."""
+        _Handler.delay = 0.35          # a segment is slow enough to interrupt
+        dl = self._downloader()
+        task = dl.create_task(self.server.url, self.save_path)
+        dl.run(task)
+
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if sum(1 for c in task.chunks if c.is_complete) >= finished:
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("no segment ever completed")
+
+        dl.pause(task)
+        dl.cancel(task, delete_file=False)
+        self.assertEqual(task.status, "cancelled")
+
+        record = DownloadRecord.load_for(self.save_path)
+        self.assertIsNotNone(record, "stopping left no progress record")
+        self.assertTrue(record.ranges, "the record holds no finished ranges")
+        return task, record
+
+    def _run_to_end(self, dl, task):
+        """Start a download the way a restarted program does, and wait."""
+        dl.run(task)                     # non-blocking: starts the threads
+        deadline = time.time() + 90
+        while time.time() < deadline and task.status not in (
+                "complete", "failed", "cancelled"):
+            time.sleep(0.05)
+        self.assertEqual(task.status, "complete",
+                         f"resume ended as {task.status} at "
+                         f"{task.total_downloaded}/{SIZE}: "
+                         f"{getattr(task, '_fatal_error', None)}")
+        return task
+
+    def test_the_restarted_download_skips_what_is_on_disk(self):
+        _, record = self._stop_after_first_segments()
+        already = list(record.ranges)
+        asked_before = len(_Handler.served)
+        resumed_from = record.completed_bytes
+
+        dl = self._downloader()
+        task = dl.create_task(self.server.url, self.save_path)
+        self._run_to_end(dl, task)
+
+        asked_after = _Handler.served[asked_before:]
+        for start, end in asked_after:
+            for held_from, held_to in already:
+                self.assertFalse(
+                    start <= held_to and held_from <= end,
+                    f"bytes {start}-{end} were fetched again although "
+                    f"{held_from}-{held_to} were already on disk")
+        fetched = sum(end - start + 1 for start, end in asked_after)
+        self.assertGreater(fetched, 0, "nothing was fetched, so nothing resumed")
+        self.assertLess(fetched, SIZE, "the whole file was fetched again")
+        self.assertEqual(task._resumed_bytes, resumed_from,
+                         "the download did not credit what the record held")
+
+        with open(self.save_path, "rb") as fh:
+            self.assertEqual(fh.read(), BODY, "the resumed file differs")
+        self.assertEqual(os.path.getsize(self.save_path), SIZE)
+        self.assertIsNone(DownloadRecord.load_for(self.save_path),
+                          "a finished download still claims to be in progress")
+        self.assertEqual([n for n in os.listdir(self.dir) if ".linkfusion" in n],
+                         [], "leftovers survived the finish")
+
+    def test_progress_is_refused_when_the_server_file_changed(self):
+        """Same name, different bytes: what a repo does when it republishes."""
+        _, record = self._stop_after_first_segments()
+        asked_before = len(_Handler.served)
+        record.total_size = SIZE + SEGMENT      # the file grew since we looked
+        record.write()
+
+        dl = self._downloader()
+        task = dl.create_task(self.server.url, self.save_path)
+        self._run_to_end(dl, task)
+
+        asked_after = _Handler.served[asked_before:]
+        self.assertEqual(sum(end - start + 1 for start, end in asked_after),
+                         SIZE, "bytes of a file that is no longer there were kept")
+        self.assertEqual(task._resumed_bytes, 0)
+        with open(self.save_path, "rb") as fh:
+            self.assertEqual(fh.read(), BODY)
+
+    def test_progress_is_refused_when_the_partial_was_cut_down(self):
+        """The .part is the user's file: it may be edited, moved, truncated."""
+        _, record = self._stop_after_first_segments()
+        asked_before = len(_Handler.served)
+        with open(self.save_path + PART_SUFFIX, "r+b") as fh:
+            fh.truncate(1024)
+
+        dl = self._downloader()
+        task = dl.create_task(self.server.url, self.save_path)
+        self._run_to_end(dl, task)
+
+        asked_after = _Handler.served[asked_before:]
+        self.assertEqual(sum(end - start + 1 for start, end in asked_after),
+                         SIZE, "a record was honoured for bytes no longer there")
+        with open(self.save_path, "rb") as fh:
+            self.assertEqual(fh.read(), BODY)
+
+    def test_a_sidecar_without_a_record_starts_from_zero(self):
+        """A partial left by an older build has nothing to vouch for it.
+
+        Trusting a file merely because it is there would let any .part of the
+        right name stand in for progress on a different URL or a different
+        version of the same file.
+        """
+        part = self.save_path + PART_SUFFIX
+        with open(part, "wb") as fh:
+            fh.write(b"x" * (SIZE // 2))
+        self.assertFalse(os.path.exists(self.save_path + STATE_SUFFIX))
+
+        dl = self._downloader()
+        task = dl.create_task(self.server.url, self.save_path)
+        self._run_to_end(dl, task)
+
+        self.assertEqual(task._resumed_bytes, 0)
+        self.assertEqual(sum(end - start + 1 for start, end in _Handler.served),
+                         SIZE)
+        with open(self.save_path, "rb") as fh:
+            self.assertEqual(fh.read(), BODY)
+
+
 class GuiQueueTest(unittest.TestCase):
     """Add to queue and Start, driven through their real signals, against the
     real engine and a real server.
@@ -394,13 +576,18 @@ class GuiQueueTest(unittest.TestCase):
                                              segment_size=SEGMENT,
                                              idle_poll_interval=0.05,
                                              stall_timeout=30.0)
-        self.panel = DownloadPanel(self.downloader)
+        # The panel remembers its list between runs now: that file belongs in a
+        # folder of its own, not in the user's queue and not beside the bytes.
+        self.store_dir = tempfile.mkdtemp(prefix="lf-gui-queue-")
+        self.panel = DownloadPanel(self.downloader,
+                                   store=Store(folder=self.store_dir))
 
     def tearDown(self):
         _Handler.delay = 0.0
         self.panel._stop_event.set()
         self.panel._generation += 1
         self.server.stop()
+        shutil.rmtree(self.store_dir, ignore_errors=True)
         for name in os.listdir(self.dir):
             try:
                 os.remove(os.path.join(self.dir, name))
@@ -426,24 +613,8 @@ class GuiQueueTest(unittest.TestCase):
         self.fail(f"timed out waiting for {what}")
 
     def _stub_dialogs(self):
-        """A modal dialog pumps a nested event loop the test never drives, so
-        in an offscreen run it is indistinguishable from a hang. Record the
-        titles instead of showing them."""
-        shown = []
-
-        def record(parent, title, text, *args, **kwargs):
-            shown.append(title)
-            return None
-
-        patcher = mock.patch.object(mw, "QMessageBox", types.SimpleNamespace(
-            information=record,
-            warning=record,
-            question=record,
-            critical=record,
-        ))
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return shown
+        """Modals block the test; answer them instead."""
+        return record_dialogs(self)
 
     def test_add_and_start_write_the_file(self):
         shown = self._stub_dialogs()
@@ -504,6 +675,114 @@ class GuiQueueTest(unittest.TestCase):
         self.assertEqual(item.status, QueueItem.FINISHED, item.error)
         with open(self.save_path, "rb") as fh:
             self.assertEqual(fh.read(), BODY)
+
+
+class CloseAndReopenTest(unittest.TestCase):
+    """Pause a download, close the program, open it again, press Start.
+
+    The report this was written against: "if I started a download, pause it,
+    exit, open it back up, all download would be gone", with the partial file
+    still sitting in the destination folder and nothing in the window referring
+    to it. The engine half of that works on records and the GUI half works on
+    rows, and the download was going missing in the space between them, so this
+    drives both through their real objects — real panel, real queue worker, real
+    engine, real server — and a second panel built out of nothing but the files
+    the first one left on disk.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.server = _Server()
+        self.dir = tempfile.mkdtemp(prefix="lf-reopen-")
+        self.store_dir = tempfile.mkdtemp(prefix="lf-reopen-queue-")
+        self.save_path = os.path.join(self.dir, "out.bin")
+
+    def tearDown(self):
+        _Handler.delay = 0.0
+        self.server.stop()
+        shutil.rmtree(self.dir, ignore_errors=True)
+        shutil.rmtree(self.store_dir, ignore_errors=True)
+
+    def _panel(self):
+        """A session of the program. The second call shares nothing with the
+        first but the two folders on disk, which is the point."""
+        downloader = ParallelDownloader(health_monitor=make_monitor(2),
+                                        segment_size=SEGMENT,
+                                        idle_poll_interval=0.05,
+                                        stall_timeout=30.0)
+        return DownloadPanel(downloader, store=Store(folder=self.store_dir))
+
+    def _pump(self, predicate, what, timeout=90.0):
+        """Wait with the event loop running: the queue worker reports through
+        signals, and nothing it says is delivered while the GUI is not pumping."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.app.processEvents()
+            if predicate():
+                self.app.processEvents()
+                return
+            time.sleep(0.02)
+        self.fail(f"timed out waiting for {what}")
+
+    def test_a_paused_download_waits_there_when_the_program_reopens(self):
+        # A single-item queue reports its result in a dialog, and a dialog an
+        # offscreen run cannot see is a run that never ends.
+        record_dialogs(self)
+        _Handler.delay = 0.2          # a segment is slow enough to interrupt
+        panel = self._panel()
+        panel.url_input.setText(self.server.url)
+        panel.output_path.setText(self.save_path)
+        panel._add_to_queue()
+        panel._start_queue()
+
+        self._pump(lambda: panel.current_task is not None and
+                   sum(1 for c in panel.current_task.chunks if c.is_complete) >= 2,
+                   "two segments to land on disk", timeout=30)
+        panel._toggle_pause()         # the Pause button
+        self.assertEqual(panel._queue_items[0].status, QueueItem.PAUSED)
+
+        panel._shutdown()             # exactly what closing the window does
+
+        record = DownloadRecord.load_for(self.save_path)
+        self.assertIsNotNone(record, "closing the program left no progress record")
+        self.assertTrue(record.ranges, "the record holds no finished ranges")
+        already = list(record.ranges)
+        resumed_from = record.completed_bytes
+        asked_before = len(_Handler.served)
+        self.assertTrue(os.path.exists(part_path_for(self.save_path)),
+                        "the partial file was deleted on close")
+        self.assertFalse(os.path.exists(self.save_path),
+                         "a part-finished download was renamed to the final name")
+
+        again = self._panel()
+        self.assertEqual(len(again._queue_items), 1,
+                         "the reopened program lists no downloads at all")
+        item = again._queue_items[0]
+        self.assertEqual(item.status, QueueItem.PAUSED,
+                         f"a part-finished download came back as {item.status}")
+        self.assertEqual(item.downloaded, resumed_from,
+                         "the row does not show what is already on disk")
+
+        again._start_queue()
+        self._pump(lambda: not again._queue_running, "the reopened queue to finish")
+        self._pump(lambda: item.status in (QueueItem.FINISHED, QueueItem.FAILED),
+                   "the row to report an end", timeout=10)
+
+        self.assertEqual(item.status, QueueItem.FINISHED, item.error)
+        with open(self.save_path, "rb") as fh:
+            self.assertEqual(fh.read(), BODY,
+                             "the continued file is not the file that was served")
+        for start, end in _Handler.served[asked_before:]:
+            for held_from, held_to in already:
+                self.assertFalse(
+                    start <= held_to and held_from <= end,
+                    f"bytes {start}-{end} were fetched again after the restart "
+                    f"although {held_from}-{held_to} were already on disk")
+        self.assertEqual([n for n in os.listdir(self.dir) if ".linkfusion" in n],
+                         [], "a sidecar outlived the finished download")
 
 
 if __name__ == "__main__":

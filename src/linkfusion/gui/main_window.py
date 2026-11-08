@@ -12,7 +12,6 @@ import functools
 import inspect
 import logging
 import logging.handlers
-import tempfile
 import threading
 import traceback
 from typing import Dict, List, Optional
@@ -35,6 +34,7 @@ from linkfusion.downloader import (
     LINK_DOWNLOADING, LINK_IDLE, LINK_PARKED, LINK_DONE, LINK_STOPPED,
 )
 from linkfusion.balancer import LoadBalancer, SOCKS5Proxy
+from linkfusion import session
 
 logger = logging.getLogger(__name__)
 
@@ -59,14 +59,11 @@ def log_file_path() -> str:
     The shipped build is windowed (console=False): there is no stderr, so
     without a file every diagnostic the engine produces — including the ones
     that explain a failure — is thrown away.
+
+    The same folder holds the saved queue and settings; named once, in
+    linkfusion.session.
     """
-    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
-    folder = os.path.join(base, "LinkFusion")
-    try:
-        os.makedirs(folder, exist_ok=True)
-        return os.path.join(folder, LOG_FILENAME)
-    except OSError:
-        return os.path.join(tempfile.gettempdir(), LOG_FILENAME)
+    return os.path.join(session.app_data_dir(), LOG_FILENAME)
 
 
 def install_file_logging() -> str:
@@ -399,6 +396,14 @@ class InterfaceMonitorWidget(QWidget):
         checkbox.blockSignals(False)
 
 
+def _as_int(value) -> int:
+    """A saved number, or zero when the file held something else."""
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
 class QueueItem:
     """One entry in the download queue. Plain Python object; shared between
     the queue worker thread and the GUI (Qt widgets are only touched on the
@@ -419,6 +424,65 @@ class QueueItem:
         self.total_size = 0
         self.downloaded = 0
         self.error = ""
+
+    def to_dict(self) -> Dict:
+        return {
+            "url": self.url,
+            "save_path": self.save_path,
+            "display_name": self.display_name,
+            "status": self.status,
+            "total_size": self.total_size,
+            "downloaded": self.downloaded,
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict, record=None) -> "QueueItem":
+        """Rebuild an item from the saved queue, deciding what it looks like now.
+
+        Nothing comes back as it was left. A download that was running is not
+        running any more, and one that was cancelled with "keep for later" was
+        kept for exactly this moment. So the status is derived from what the
+        disk holds rather than repeated from what the list remembered:
+
+            finished and the file is there  ->  stays finished
+            progress on disk                ->  paused, waiting for Start
+            nothing to continue from        ->  queued, from the beginning
+
+        Whether those bytes may actually be reused is the engine's decision at
+        Start (see linkfusion.session); this only decides what the row says
+        until then, so that opening the program shows the downloads the user
+        was talking about instead of an empty list.
+        """
+        item = cls(str(data.get("url") or ""), str(data.get("save_path") or ""))
+        if data.get("display_name"):
+            item.display_name = str(data["display_name"])
+        item.total_size = _as_int(data.get("total_size"))
+        item.downloaded = _as_int(data.get("downloaded"))
+
+        if str(data.get("status") or "") == cls.FINISHED:
+            if os.path.exists(item.save_path):
+                item.status = cls.FINISHED
+                return item
+            # The finished file has been deleted since: offer the download
+            # again instead of keeping a row that can never mean anything.
+            item.status = cls.QUEUED
+            item.downloaded = 0
+            return item
+
+        if record is not None and record.completed_bytes:
+            # The record beside the file is nearer the truth than the list was
+            item.downloaded = record.completed_bytes
+            if record.total_size:
+                item.total_size = record.total_size
+            item.status = cls.PAUSED
+        elif item.downloaded > 0:
+            item.status = cls.PAUSED
+        else:
+            item.status = cls.QUEUED
+            item.downloaded = 0
+        item.error = ""      # whatever went wrong was in the previous session
+        return item
 
     def progress_text(self) -> str:
         if self.status == self.QUEUED:
@@ -450,9 +514,12 @@ class DownloadPanel(QWidget):
     _item_started = pyqtSignal()
     _queue_finished = pyqtSignal(str)
     
-    def __init__(self, downloader: ParallelDownloader, parent=None):
+    def __init__(self, downloader: ParallelDownloader, store=None, parent=None):
         super().__init__(parent)
         self.downloader = downloader
+        # Where the queue and the settings are remembered. Injectable so a test
+        # does not write into the user's real download list.
+        self._store = store or session.Store()
         self.current_task: Optional[DownloadTask] = None
         self.throughput_graph = ThroughputGraph()
         self.throughput_graph.label = "Combined Throughput (MB/s)"
@@ -469,6 +536,50 @@ class DownloadPanel(QWidget):
         self._last_error = ""
         self._setup_ui()
         self._connect_signals()
+        self._restore_queue()
+
+    # ------------------------------------------------------------- persistence
+
+    def _save_queue(self, force: bool = True):
+        """Write the list out so the next start can show it.
+
+        Never raised to the caller: the download in front of the user matters
+        more than the list, and Store already logs what went wrong.
+        """
+        with self._queue_lock:
+            payload = [item.to_dict() for item in self._queue_items]
+        try:
+            self._store.save_queue(payload, force=force)
+        except Exception:
+            logger.exception("Could not save the download list")
+
+    def _restore_queue(self):
+        """Show the downloads this program was told about last time."""
+        items: List[QueueItem] = []
+        resumable = 0
+        for data in self._store.load_queue():
+            saved_path = str(data.get("save_path") or "")
+            record = None
+            if saved_path and str(data.get("status") or "") != QueueItem.FINISHED:
+                # What is on disk beside the file outranks what the list
+                # remembered: the list is a snapshot of a display.
+                record = session.DownloadRecord.load_for(saved_path)
+            item = QueueItem.from_dict(data, record)
+            if not item.url or not item.save_path:
+                continue
+            if item.status == QueueItem.PAUSED:
+                resumable += 1
+            items.append(item)
+
+        if not items:
+            return
+        with self._queue_lock:
+            self._queue_items = items
+        self._rebuild_queue_table()
+        if resumable:
+            self._show_status(
+                f"{resumable} download(s) from the last session are paused — "
+                f"press Start to continue them", msecs=15000)
     
     def _setup_ui(self):
         layout = QVBoxLayout(self)
@@ -652,11 +763,51 @@ class DownloadPanel(QWidget):
         if not output:
             QMessageBox.warning(self, "Error", "Please select a save location")
             return
-        
+
+        if self._find_duplicate(url, output) is not None:
+            # Two rows for the same file would be two downloads writing one
+            # .part. With the queue surviving restarts this is an easy mistake:
+            # the row is still there, and typing the URL in again looks safe.
+            self._show_status("That file is already in the queue")
+            return
+
         item = QueueItem(url, output)
         with self._queue_lock:
             self._queue_items.append(item)
         self._rebuild_queue_table()
+        self._save_queue()
+
+        note = self._partial_note(output)
+        if note:
+            self._show_status(f"{item.display_name}: {note}", msecs=12000)
+
+    def _find_duplicate(self, url: str, save_path: str) -> Optional[QueueItem]:
+        """An unfinished item already queued for this URL and destination."""
+        wanted = os.path.normcase(os.path.abspath(save_path))
+        with self._queue_lock:
+            for item in self._queue_items:
+                if item.status == QueueItem.FINISHED:
+                    continue
+                if item.url != url:
+                    continue
+                try:
+                    other = os.path.normcase(os.path.abspath(item.save_path))
+                except (OSError, ValueError):
+                    other = item.save_path
+                if other == wanted:
+                    return item
+        return None
+
+    def _partial_note(self, save_path: str) -> str:
+        """Say what will happen with the bytes already sitting at that name."""
+        record = session.DownloadRecord.load_for(save_path)
+        if record is not None and record.completed_bytes:
+            return (f"{record.percent:.0f}% of this file is already downloaded; "
+                    f"Start will continue from there")
+        if os.path.exists(session.part_path_for(save_path)):
+            return ("a partial file is here but nothing records which parts of "
+                    "it are intact, so it will be downloaded again")
+        return ""
     
     def _set_controls(self, active: bool):
         """Enable/disable the queue control buttons."""
@@ -692,7 +843,22 @@ class DownloadPanel(QWidget):
                 with self._queue_lock:
                     self._queue_items.append(QueueItem(url, output))
                 self._rebuild_queue_table()
-        
+                self._save_queue()
+
+        # An item that came back from the last session is paused, not queued:
+        # it was not running when the program closed, and Start is what turns
+        # "remembered" into "downloading". The button is disabled while a queue
+        # is running, so a paused item reachable from here is always one that
+        # is waiting for this click and nothing else.
+        with self._queue_lock:
+            waiting = [i for i in self._queue_items
+                       if i.status == QueueItem.PAUSED]
+            for item in waiting:
+                item.status = QueueItem.QUEUED
+        if waiting:
+            self._rebuild_queue_table()
+            self._save_queue()
+
         if not any(i.status == QueueItem.QUEUED for i in self._snapshot_items()):
             QMessageBox.information(
                 self, "Queue",
@@ -826,19 +992,48 @@ class DownloadPanel(QWidget):
         if self.current_task.status in TERMINAL_TASK_STATUSES:
             self._show_status("That download has already ended")
             return
-        
-        reply = QMessageBox.question(
-            self, "Cancel Download",
-            "Cancel the current download and delete the partial file?\n"
-            "The rest of the queue will continue.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes
-        )
-        
-        if reply == QMessageBox.StandardButton.Yes:
-            self._cancel_deleted_file = True
-            self.downloader.cancel(self.current_task, delete_file=True)
-            # The queue worker detects the cancelled state and moves on
+
+        delete = self._ask_cancel_keeps_file()
+        if delete is None:
+            return          # "No": nothing was cancelled, keep downloading
+        self._cancel_deleted_file = delete
+        self.downloader.cancel(self.current_task, delete_file=delete)
+        # The queue worker detects the cancelled state and moves on
+        if delete:
+            self._show_status("Cancelled — the partial file was deleted")
+        else:
+            self._show_status("Cancelled — what was downloaded so far is kept; "
+                              "Start will continue it", msecs=12000)
+        self._save_queue()
+
+    def _ask_cancel_keeps_file(self, question: str = "Cancel this download?") -> Optional[bool]:
+        """True to delete the partial file, False to keep it, None to back out.
+
+        Deleting used to be the only thing Cancel could do, which made it the
+        most expensive button in the program: stopping a 40 GB download to
+        change where it was going cost every byte of it. Keeping is the
+        default now, because with a saved queue and a progress record the bytes
+        are worth something again.
+        """
+        if self._closing:
+            return False        # shutting down: nobody is there to answer
+        box = QMessageBox(self)
+        box.setWindowTitle("Cancel Download")
+        box.setText(question)
+        box.setInformativeText(
+            "Keep the data downloaded so far so it can be continued later, or "
+            "delete it now.\n\nThe rest of the queue will continue either way.")
+        keep = box.addButton("Keep for later", QMessageBox.ButtonRole.AcceptRole)
+        remove = box.addButton("Delete now", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.No)
+        box.setDefaultButton(keep)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is remove:
+            return True
+        if clicked is keep:
+            return False
+        return None
     
     @safe_slot
     def _clear_queue(self):
@@ -854,6 +1049,11 @@ class DownloadPanel(QWidget):
         self._set_controls(False)
         self.pause_btn.setText("Pause")
         self._rebuild_queue_table()
+        # Clear Queue means "forget this list", so the saved copy goes too —
+        # otherwise the downloads would reappear next time the program opens,
+        # which is the opposite of what the button says. The half-downloaded
+        # files themselves are left alone.
+        self._store.discard()
     
     def _shutdown(self):
         """Stop the queue and current download quietly (app close)."""
@@ -862,17 +1062,38 @@ class DownloadPanel(QWidget):
         self._closing = True
         self._stop_event.set()
         task = self.current_task
+        item = self._current_item
         if task is not None and task.status not in TERMINAL_TASK_STATUSES:
             # Keep what was downloaded: the .part sidecar stays on disk (the
-            # destination name was never created, so nothing is faked).
+            # destination name was never created, so nothing is faked), and
+            # cancel() writes down which ranges of it are intact.
             self._cancel_deleted_file = False
             self.downloader.cancel(task, delete_file=False)
+            if item is not None:
+                # Saying "Downloading" about a program that is about to not be
+                # running anything would be a claim the next start could not
+                # take back on its own.
+                with self._queue_lock:
+                    item.downloaded = max(item.downloaded, task.total_downloaded)
+                    item.total_size = item.total_size or task.total_size
+                    item.status = (QueueItem.PAUSED if item.downloaded
+                                   else QueueItem.QUEUED)
         self._set_controls(False)
+        # Last chance to remember the list: this is the write that makes
+        # "pause it, close the program, open it tomorrow" mean anything.
+        self._save_queue(force=True)
     
     @safe_slot
     def _on_progress(self, task: DownloadTask):
         if task is not self.current_task:
             return  # a callback from the download that just ended
+        note = getattr(task, "resume_note", "")
+        if note and not getattr(task, "_resume_note_shown", False):
+            # The engine decided the bytes on disk could not be trusted. Worth
+            # a line on screen: a download starting at 0% again looks like a
+            # bug unless something says why.
+            task._resume_note_shown = True
+            self._show_status(note, msecs=15000)
         progress = int(task.progress * 100)
         self.progress_bar.setValue(progress)
         
@@ -904,6 +1125,11 @@ class DownloadPanel(QWidget):
             self._current_item.total_size = task.total_size
             self._current_item.downloaded = task.total_downloaded
             self._item_progress.emit(self._current_item)
+
+        # Progress arrives twice a second; the saved list is allowed to lag
+        # that by the store's own interval. It is display state, and rewriting
+        # a file that often is disk wear for nothing.
+        self._save_queue(force=False)
     
     @safe_slot
     def _on_chunk_complete(self, chunk: DownloadChunk):
@@ -1019,6 +1245,10 @@ class DownloadPanel(QWidget):
             if len(buttons) >= 2:
                 buttons[0].setEnabled(item.status == QueueItem.QUEUED)
                 buttons[1].setEnabled(item.status == QueueItem.QUEUED)
+        # What the row says now is what the next start should say: a download
+        # that ends or is paused between saves must not come back claiming to
+        # be running.
+        self._save_queue()
     
     @safe_slot
     def _on_item_progress(self, item: QueueItem):
@@ -1067,11 +1297,26 @@ class DownloadPanel(QWidget):
                 self._queue_items[new_idx], self._queue_items[idx]
             )
         self._rebuild_queue_table()
+        # The order is part of what is remembered: the queue should come back
+        # in the order the user put it in, not in the order they typed it.
+        self._save_queue()
     
     @safe_slot
     def _on_delete_item(self, item: QueueItem):
         """Remove an item. Deleting the active item cancels its download."""
         current = item is self._current_item
+        delete_file = False
+        if current and not self._closing:
+            task = self.current_task
+            if task is not None and task.status not in TERMINAL_TASK_STATUSES:
+                # The same bytes are at stake as with the Cancel button, so the
+                # same question is asked: one click on a ✕ must not be able to
+                # throw away a download that took an hour.
+                answer = self._ask_cancel_keeps_file(
+                    "Remove this download from the queue?")
+                if answer is None:
+                    return
+                delete_file = answer
         with self._queue_lock:
             if item in self._queue_items:
                 self._queue_items.remove(item)
@@ -1081,11 +1326,13 @@ class DownloadPanel(QWidget):
         if current:
             task = self.current_task
             if task is not None and task.status not in TERMINAL_TASK_STATUSES:
-                self._cancel_deleted_file = True
+                self._cancel_deleted_file = delete_file
                 # Cancelling joins worker threads: never do that holding the
                 # queue lock, or the queue worker could deadlock against us.
-                self.downloader.cancel(task, delete_file=True)
+                self.downloader.cancel(task, delete_file=delete_file)
         self._rebuild_queue_table()
+        # Remove means remove: the row should not reappear on the next start.
+        self._save_queue()
     
     @safe_slot
     def _on_complete(self, task: DownloadTask):
@@ -1132,6 +1379,9 @@ class DownloadPanel(QWidget):
         if self._current_item is not None and task is self.current_task:
             self._current_item.error = error
             self._item_progress.emit(self._current_item)
+            # The reason belongs in the saved row too: it is the only place the
+            # user will look for it after a restart.
+            self._save_queue()
         
         self.pause_btn.setText("Pause")
         self._show_status(f"Download failed: {error}", 12000)
@@ -1243,10 +1493,25 @@ class DownloadPanel(QWidget):
 
 class MainWindow(QMainWindow):
     """Main application window."""
-    
-    def __init__(self):
+
+    # Settings worth remembering, and the widget holding each. Anything not
+    # listed here is decided again on every start, which is what made the
+    # Settings tab feel like it had been thrown away.
+    _SETTING_FIELDS = (
+        ("max_retries", "max_retries_spin"),
+        ("segment_size_mb", "min_chunk_spin"),
+        ("ping_interval", "ping_interval_spin"),
+        ("throughput_interval", "throughput_interval_spin"),
+        ("proxy_port", "proxy_port_spin"),
+        ("operation_mode", "mode_combo"),
+    )
+
+    def __init__(self, store=None):
         super().__init__()
-        
+        # Injectable so a test can point the whole window at a scratch folder
+        # instead of the user's real download list and settings.
+        self._store = store or session.Store()
+
         # Core components
         self.health_monitor = HealthMonitor()
         self.downloader = ParallelDownloader(health_monitor=self.health_monitor)
@@ -1254,6 +1519,7 @@ class MainWindow(QMainWindow):
         self.socks_proxy = SOCKS5Proxy(load_balancer=self.load_balancer, port=1080)
         
         self._setup_ui()
+        self._load_settings()
         self._start_monitoring()
     
     def _setup_ui(self):
@@ -1281,7 +1547,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.monitor_widget, "📡 Interfaces")
         
         # Tab 2: Download Accelerator
-        self.download_panel = DownloadPanel(self.downloader)
+        self.download_panel = DownloadPanel(self.downloader, store=self._store)
         self.tabs.addTab(self.download_panel, "⬇ Download Accelerator")
         
         # Tab 3: Settings
@@ -1395,13 +1661,66 @@ class MainWindow(QMainWindow):
     
     @safe_slot
     def _apply_settings(self):
+        self._apply_engine_settings()
+        self._apply_proxy_mode()
+        self._save_settings()
+        self.statusBar().showMessage("Settings applied")
+
+    def _apply_engine_settings(self):
+        """Push the numbers in the Settings tab into the objects that use them."""
         self.downloader.max_retries = max(1, self.max_retries_spin.value())
         self.downloader.segment_size = self.min_chunk_spin.value() * 1024 * 1024
         self.health_monitor.check_interval = self.ping_interval_spin.value()
         self.health_monitor.throughput_interval = self.throughput_interval_spin.value()
 
-        self._apply_proxy_mode()
-        self.statusBar().showMessage("Settings applied")
+    def _setting_values(self) -> Dict:
+        values = {}
+        for key, attr in self._SETTING_FIELDS:
+            widget = getattr(self, attr, None)
+            if widget is None:
+                continue
+            values[key] = (widget.currentText() if isinstance(widget, QComboBox)
+                           else widget.value())
+        return values
+
+    def _save_settings(self):
+        try:
+            self._store.save_settings(self._setting_values())
+        except Exception:
+            # Settings are worth having next time; they are never worth an
+            # error dialog in front of a download that is running.
+            logger.exception("Could not save the settings")
+
+    def _load_settings(self):
+        """Put yesterday's values back before anything reads them.
+
+        Done between building the widgets and starting the monitor: the spin
+        boxes have to hold the saved numbers when they are first drawn, and the
+        engine has to be running with them, or the window shows one thing and
+        downloads another.
+        """
+        values = self._store.load_settings()
+        for key, attr in self._SETTING_FIELDS:
+            if key not in values:
+                continue
+            widget = getattr(self, attr, None)
+            if widget is None:
+                continue
+            if isinstance(widget, QComboBox):
+                index = widget.findText(str(values[key]))
+                if index == -1:
+                    logger.warning(f"Saved operation mode {values[key]!r} is no "
+                                   f"longer one of the choices")
+                else:
+                    widget.setCurrentIndex(index)
+                continue
+            try:
+                widget.setValue(int(values[key]))
+            except (TypeError, ValueError):
+                # A spin box clamps, so an out-of-range number lands on the
+                # nearest edge rather than being rejected outright.
+                logger.warning(f"Saved setting {key}={values[key]!r} is not usable")
+        self._apply_engine_settings()
 
     def _apply_proxy_mode(self, startup: bool = False):
         """Bring the proxy in line with the Operation Mode and Port fields.

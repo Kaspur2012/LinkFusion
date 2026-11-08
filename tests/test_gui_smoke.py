@@ -12,8 +12,10 @@ Needs PyQt6; the offscreen platform plugin is selected automatically.
 """
 
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -26,9 +28,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from unittest import mock
 
-from PyQt6.QtWidgets import QApplication, QPushButton, QMessageBox  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 import linkfusion.gui.main_window as mw  # noqa: E402
+from linkfusion import session  # noqa: E402
 from linkfusion.gui.main_window import (  # noqa: E402
     DownloadPanel, InterfaceMonitorWidget, QueueItem, ThroughputGraph,
 )
@@ -40,6 +43,89 @@ APP = None
 def setUpModule():
     global APP
     APP = QApplication.instance() or QApplication([])
+
+
+def scratch_store(test):
+    """A download list of the test's own, in a folder that goes away.
+
+    The panel now reads and writes the queue it shows between runs, so a test
+    built without this would both edit the downloads the user really has queued
+    and start from whatever they happened to leave there.
+    """
+    folder = tempfile.mkdtemp(prefix="lf-queue-test-")
+    test.addCleanup(shutil.rmtree, folder, True)
+    return session.Store(folder=folder)
+
+
+def stub_dialogs(test, answer=None):
+    """Answer a modal instead of showing one.
+
+    A modal pumps a nested event loop that an offscreen test never drives, so
+    showing one is indistinguishable from hanging the run. `answer` is either a
+    QMessageBox.StandardButton for the static helpers, or the text of the
+    button to press on a box the code assembles itself — "Keep for later",
+    "Delete now". Returns the titles of the dialogs that were asked.
+    """
+    from PyQt6.QtWidgets import QMessageBox as Real
+    wanted = Real.StandardButton.No if answer is None else answer
+    asked = []
+
+    class FakeBox:
+        StandardButton = Real.StandardButton
+        ButtonRole = Real.ButtonRole
+
+        def __init__(self, parent=None):
+            self._buttons = {}
+            self._clicked = None
+
+        def setWindowTitle(self, text):
+            asked.append(text)
+
+        def setText(self, text):
+            pass
+
+        def setInformativeText(self, text):
+            pass
+
+        def setDefaultButton(self, button):
+            pass
+
+        def addButton(self, button, role=None):
+            key = button if isinstance(button, str) else str(button)
+            self._buttons[key] = button
+            return button
+
+        def exec(self):
+            key = wanted if isinstance(wanted, str) else str(wanted)
+            self._clicked = self._buttons.get(key)
+            return 0
+
+        def clickedButton(self):
+            return self._clicked
+
+        @classmethod
+        def question(cls, *args, **kwargs):
+            asked.append(args[1] if len(args) > 1 else "question")
+            if isinstance(wanted, str):
+                return cls.StandardButton.No
+            return wanted
+
+        @classmethod
+        def warning(cls, *args, **kwargs):
+            asked.append(args[1] if len(args) > 1 else "warning")
+
+        @classmethod
+        def information(cls, *args, **kwargs):
+            asked.append(args[1] if len(args) > 1 else "information")
+
+        @classmethod
+        def critical(cls, *args, **kwargs):
+            asked.append(args[1] if len(args) > 1 else "critical")
+
+    patcher = mock.patch.object(mw, "QMessageBox", FakeBox)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return asked
 
 
 # --------------------------------------------------------------------- fakes
@@ -303,7 +389,7 @@ class InterfaceTableTest(unittest.TestCase):
 class DownloadPanelTest(unittest.TestCase):
     def setUp(self):
         self.downloader = FakeDownloader()
-        self.panel = DownloadPanel(self.downloader)
+        self.panel = DownloadPanel(self.downloader, store=scratch_store(self))
 
     def test_add_and_rebuild_the_queue(self):
         self.panel.url_input.setText("http://example.invalid/a.bin")
@@ -329,6 +415,7 @@ class DownloadPanelTest(unittest.TestCase):
         self.assertIs(self.panel._queue_items[0], second)
 
     def test_deleting_the_active_item_cancels_it(self):
+        stub_dialogs(self, "Delete now")
         items = [QueueItem("http://e/0", "0.bin"), QueueItem("http://e/1", "1.bin")]
         keep = items[1]
         self.panel._queue_items = list(items)
@@ -340,6 +427,37 @@ class DownloadPanelTest(unittest.TestCase):
         self.assertEqual(self.panel._queue_items, [keep])
         self.assertEqual(self.downloader.cancelled, [(task, True)])
         self.assertIsNone(self.panel._current_item)
+
+    def test_removing_the_active_item_can_keep_the_partial_file(self):
+        """Answering "Keep for later" costs nothing that can be got back: the
+        row goes, the bytes stay, and the progress record says which of them
+        are intact, so adding the URL again continues instead of restarting."""
+        stub_dialogs(self, "Keep for later")
+        items = [QueueItem("http://e/0", "0.bin")]
+        self.panel._queue_items = list(items)
+        self.panel._current_item = items[0]
+        task = self.panel.current_task = self.downloader.create_task("u", "0.bin")
+
+        self.panel._on_delete_item(items[0])
+
+        self.assertEqual(self.panel._queue_items, [])
+        self.assertEqual(self.downloader.cancelled, [(task, False)])
+
+    def test_saying_no_to_a_delete_changes_nothing(self):
+        """The ✕ is one click and no confirmation of its own; the question is
+        the only thing standing between it and a cancelled download."""
+        stub_dialogs(self, "No")
+        items = [QueueItem("http://e/0", "0.bin")]
+        self.panel._queue_items = list(items)
+        self.panel._current_item = items[0]
+        task = self.panel.current_task = self.downloader.create_task("u", "0.bin")
+
+        self.panel._on_delete_item(items[0])
+
+        self.assertEqual(self.panel._queue_items, items)
+        self.assertEqual(self.downloader.cancelled, [])
+        self.assertIs(self.panel._current_item, items[0])
+        self.assertEqual(task.status, "downloading")
 
     def test_clear_queue_empties_and_stops(self):
         items = [QueueItem("http://e/0", "0.bin")]
@@ -392,7 +510,7 @@ class LinkStatusTableTest(unittest.TestCase):
     def setUp(self):
         self.downloader = FakeDownloader()
         self.downloader.health_monitor = None
-        self.panel = DownloadPanel(self.downloader)
+        self.panel = DownloadPanel(self.downloader, store=scratch_store(self))
 
     def _links(self, *specs):
         """specs: ("L1", LinkState.UP) as the health monitor currently sees them."""
@@ -495,7 +613,7 @@ class QueueWorkerTest(unittest.TestCase):
 
     def setUp(self):
         self.downloader = FakeDownloader()
-        self.panel = DownloadPanel(self.downloader)
+        self.panel = DownloadPanel(self.downloader, store=scratch_store(self))
 
     def test_an_item_that_raises_does_not_stall_the_queue(self):
         class Exploding(FakeDownloader):
@@ -534,7 +652,7 @@ class MainWindowTest(unittest.TestCase):
         mw.LoadBalancer = lambda *a, **k: types.SimpleNamespace(
             start=lambda: None, stop=lambda: None)
         mw.SOCKS5Proxy = lambda *a, **k: self.proxy
-        self.window = mw.MainWindow()
+        self.window = mw.MainWindow(store=scratch_store(self))
 
     def tearDown(self):
         mw.HealthMonitor, mw.ParallelDownloader, mw.LoadBalancer, \
@@ -604,7 +722,7 @@ class SignalWiringTest(unittest.TestCase):
                                            lambda: self.guard_hits.append(1))]
         self._patches[0].start()
         self.downloader = FakeDownloader()
-        self.panel = DownloadPanel(self.downloader)
+        self.panel = DownloadPanel(self.downloader, store=scratch_store(self))
 
     def tearDown(self):
         self.panel._stop_event.set()
@@ -724,7 +842,7 @@ class SignalWiringTest(unittest.TestCase):
             self.assertEqual(self.downloader.resumed, [task])
             self.assertEqual(pause_btn.text(), "Pause")
 
-            self._stub_dialogs(QMessageBox.StandardButton.Yes)
+            self._stub_dialogs("Delete now")
             self._click("Cancel")
             self.assert_no_slot_errors()
             self.assertEqual(self.downloader.cancelled, [(task, True)])
@@ -736,17 +854,7 @@ class SignalWiringTest(unittest.TestCase):
 
     def _stub_dialogs(self, answer=None):
         """Modals block the test; answer them instead."""
-        from PyQt6.QtWidgets import QMessageBox as Real
-        answer = Real.StandardButton.No if answer is None else answer
-        p = mock.patch.object(mw, "QMessageBox", types.SimpleNamespace(
-            StandardButton=Real.StandardButton,
-            question=lambda *a, **k: answer,
-            warning=lambda *a, **k: None,
-            information=lambda *a, **k: None,
-            critical=lambda *a, **k: None,
-        ))
-        p.start()
-        self._patches.append(p)
+        return stub_dialogs(self, answer)
 
     def test_clear_queue_button_empties_the_queue(self):
         self.panel._queue_items = [QueueItem("http://e/0", "0.bin")]
@@ -774,7 +882,7 @@ class SignalWiringTest(unittest.TestCase):
             start=lambda: None, stop=lambda: None)
         mw.SOCKS5Proxy = lambda *a, **k: proxy
         try:
-            window = mw.MainWindow()
+            window = mw.MainWindow(store=scratch_store(self))
             try:
                 window.mode_combo.setCurrentText("Both")
                 window.proxy_port_spin.setValue(1099)
@@ -793,6 +901,281 @@ class SignalWiringTest(unittest.TestCase):
         finally:
             mw.HealthMonitor, mw.ParallelDownloader, mw.LoadBalancer, \
                 mw.SOCKS5Proxy = orig
+
+
+class QueuePersistenceTest(unittest.TestCase):
+    """What the download list looks like after the program has been closed.
+
+    The complaint these cover: a download was paused, the program was closed,
+    and reopening it showed an empty list while the half-finished file sat on
+    disk with nothing in the window referring to it.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="lf-queue-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.downloader = FakeDownloader()
+
+    def _panel(self):
+        """A panel opening the saved list in this folder. Calling it again is
+        what starting the program again looks like."""
+        return DownloadPanel(self.downloader, store=session.Store(folder=self.dir))
+
+    def _add(self, panel, url, name):
+        panel.url_input.setText(url)
+        panel.output_path.setText(os.path.join(self.dir, name))
+        panel._add_to_queue()
+
+    def _row(self, panel, name):
+        for i, item in enumerate(panel._queue_items):
+            if item.display_name == name:
+                return i, item
+        self.fail(f"{name} is not in the restored queue: "
+                  f"{[i.display_name for i in panel._queue_items]}")
+
+    def _pump(self, seconds=3.0):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            APP.processEvents()
+            time.sleep(0.01)
+
+    def test_the_list_is_still_there_next_time_the_program_opens(self):
+        panel = self._panel()
+        self._add(panel, "http://example.invalid/a.bin", "a.bin")
+        self._add(panel, "http://example.invalid/b.bin", "b.bin")
+
+        again = self._panel()
+        self.assertEqual([i.display_name for i in again._queue_items],
+                         ["a.bin", "b.bin"])
+        self.assertEqual(again._queue_items[0].url, "http://example.invalid/a.bin")
+        self.assertEqual(again.queue_table.rowCount(), 2)
+
+    def test_the_order_it_was_left_in_is_the_order_it_comes_back(self):
+        panel = self._panel()
+        for name in ("a.bin", "b.bin", "c.bin"):
+            self._add(panel, f"http://example.invalid/{name}", name)
+        panel._on_move_item(panel._queue_items[2], -1)
+
+        again = self._panel()
+        self.assertEqual([i.display_name for i in again._queue_items],
+                         ["a.bin", "c.bin", "b.bin"])
+
+    def test_the_same_file_and_url_is_not_queued_twice(self):
+        """With the list surviving restarts, re-adding what is already listed
+        is an easy mistake — and two rows for one .part is two downloads
+        writing one file."""
+        panel = self._panel()
+        self._add(panel, "http://example.invalid/a.bin", "a.bin")
+        self._add(panel, "http://example.invalid/a.bin", "a.bin")
+        self.assertEqual(len(panel._queue_items), 1)
+
+    def test_a_part_finished_download_comes_back_paused_with_its_progress(self):
+        panel = self._panel()
+        self._add(panel, "http://example.invalid/a.bin", "a.bin")
+        item = panel._queue_items[0]
+        item.total_size = 1000
+        item.downloaded = 400
+        item.status = QueueItem.DOWNLOADING        # the program was closed here
+        panel._save_queue()
+
+        again = self._panel()
+        row, restored = self._row(again, "a.bin")
+        self.assertEqual(restored.status, QueueItem.PAUSED)
+        self.assertEqual(restored.downloaded, 400)
+        self.assertEqual(again.queue_table.item(row, 1).text(), QueueItem.PAUSED)
+        self.assertIn("40%", again.queue_table.item(row, 2).text())
+
+    def test_a_download_that_never_began_comes_back_queued(self):
+        panel = self._panel()
+        self._add(panel, "http://example.invalid/a.bin", "a.bin")
+
+        again = self._panel()
+        self.assertEqual(again._queue_items[0].status, QueueItem.QUEUED)
+
+    def test_what_is_on_disk_decides_what_a_row_claims(self):
+        """The list holds a number from the last progress tick; the record
+        beside the bytes says what is really there. The disk wins."""
+        save_path = os.path.join(self.dir, "big.bin")
+        session.DownloadRecord(url="http://example.invalid/big.bin", save_path=save_path,
+                       total_size=1000, ranges=[(0, 249)]).write()
+        with open(session.part_path_for(save_path), "wb") as fh:
+            fh.write(b"\0" * 250)
+
+        panel = self._panel()
+        self._add(panel, "http://example.invalid/big.bin", "big.bin")
+        # Saved before any progress tick has run: on its own the list would say
+        # nothing had been downloaded, and the file is a quarter full.
+        panel._save_queue()
+
+        again = self._panel()
+        _, restored = self._row(again, "big.bin")
+        self.assertEqual(restored.status, QueueItem.PAUSED)
+        self.assertEqual(restored.downloaded, 250)
+
+    def test_a_partial_nothing_records_promises_no_progress(self):
+        """Bytes alone are not progress. A .part left by an older build, or by
+        a crash before the first record was written, holds an unknown set of
+        ranges; claiming credit for it would produce a file of the right size
+        that is wrong in the middle."""
+        save_path = os.path.join(self.dir, "orphan.bin")
+        with open(session.part_path_for(save_path), "wb") as fh:
+            fh.write(b"\0" * 500)
+
+        panel = self._panel()
+        self._add(panel, "http://example.invalid/orphan.bin", "orphan.bin")
+
+        again = self._panel()
+        _, restored = self._row(again, "orphan.bin")
+        self.assertEqual(restored.status, QueueItem.QUEUED)
+        self.assertEqual(restored.downloaded, 0)
+
+    def test_adding_a_file_that_is_part_way_down_says_what_will_happen(self):
+        save_path = os.path.join(self.dir, "big.bin")
+        session.DownloadRecord(url="u", save_path=save_path, total_size=1000,
+                       ranges=[(0, 499)]).write()
+        self.assertIn("50%", self._panel()._partial_note(save_path))
+
+    def test_adding_an_unrecorded_partial_says_it_starts_over(self):
+        save_path = os.path.join(self.dir, "orphan.bin")
+        with open(session.part_path_for(save_path), "wb") as fh:
+            fh.write(b"\0" * 500)
+        self.assertIn("downloaded again", self._panel()._partial_note(save_path))
+
+    def test_a_finished_download_is_still_listed_while_its_file_is_there(self):
+        """Finished rows are the history of what the program did today; losing
+        them at the next start made it look like the download had never run."""
+        save_path = os.path.join(self.dir, "done.bin")
+        panel = self._panel()
+        self._add(panel, "http://example.invalid/done.bin", "done.bin")
+        with open(save_path, "wb") as fh:
+            fh.write(b"x" * 10)
+        item = panel._queue_items[0]
+        item.status = QueueItem.FINISHED
+        item.total_size = 10
+        item.downloaded = 10
+        panel._save_queue()
+
+        again = self._panel()
+        _, restored = self._row(again, "done.bin")
+        self.assertEqual(restored.status, QueueItem.FINISHED)
+
+    def test_a_finished_download_whose_file_was_deleted_offers_it_again(self):
+        panel = self._panel()
+        self._add(panel, "http://example.invalid/done.bin", "done.bin")
+        item = panel._queue_items[0]
+        item.status = QueueItem.FINISHED
+        item.total_size = 10
+        item.downloaded = 10
+        panel._save_queue()
+
+        again = self._panel()
+        _, restored = self._row(again, "done.bin")
+        self.assertEqual(restored.status, QueueItem.QUEUED)
+        self.assertEqual(restored.downloaded, 0)
+
+    def test_start_picks_up_what_came_back_paused(self):
+        """Restored rows are not decoration: one click on Start continues them,
+        and the engine is what decides whether the bytes on disk are usable."""
+        first = self._panel()
+        self._add(first, "http://example.invalid/a.bin", "a.bin")
+        item = first._queue_items[0]
+        item.total_size = 1000
+        item.downloaded = 400
+        item.status = QueueItem.PAUSED
+        first._save_queue()
+
+        again = self._panel()
+        _, restored = self._row(again, "a.bin")
+        self.assertEqual(restored.status, QueueItem.PAUSED)
+
+        again._start_queue()
+        self._pump()
+        self.assertEqual(len(self.downloader.started), 1,
+                         "Start ignored the download that came back paused")
+        self.assertEqual(self.downloader.started[0].save_path,
+                         os.path.join(self.dir, "a.bin"))
+        self.assertEqual(restored.status, QueueItem.FINISHED, restored.error)
+
+    def test_clear_queue_forgets_the_list_but_not_the_bytes(self):
+        panel = self._panel()
+        save_path = os.path.join(self.dir, "a.bin")
+        self._add(panel, "http://example.invalid/a.bin", "a.bin")
+        part = session.part_path_for(save_path)
+        with open(part, "wb") as fh:
+            fh.write(b"data")
+
+        panel._clear_queue()
+
+        again = self._panel()
+        self.assertEqual(again._queue_items, [])
+        self.assertTrue(os.path.exists(part),
+                        "forgetting the list deleted the file it referred to")
+
+
+class SettingsPersistenceTest(unittest.TestCase):
+    """The Settings tab reset itself on every start, so a value chosen once
+    for a bad line was quietly back to the default by the next session."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="lf-settings-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self._orig = (mw.HealthMonitor, mw.ParallelDownloader, mw.LoadBalancer,
+                      mw.SOCKS5Proxy)
+        mw.HealthMonitor = lambda *a, **k: FakeMonitor()
+        mw.ParallelDownloader = lambda *a, **k: FakeDownloader()
+        mw.LoadBalancer = lambda *a, **k: types.SimpleNamespace(
+            start=lambda: None, stop=lambda: None)
+        mw.SOCKS5Proxy = lambda *a, **k: FakeProxy()
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        mw.HealthMonitor, mw.ParallelDownloader, mw.LoadBalancer, \
+            mw.SOCKS5Proxy = self._orig
+
+    def _window(self):
+        """A window opening the settings folder. Twice is two sessions."""
+        window = mw.MainWindow(store=session.Store(folder=self.dir))
+        self.addCleanup(self._close, window)
+        return window
+
+    @staticmethod
+    def _close(window):
+        window._closing = True
+        window.close()
+
+    def test_apply_is_what_the_next_session_reads(self):
+        window = self._window()
+        window.min_chunk_spin.setValue(96)
+        window.max_retries_spin.setValue(7)
+        window.ping_interval_spin.setValue(5)
+        window.throughput_interval_spin.setValue(45)
+        window.proxy_port_spin.setValue(1099)
+        window._apply_settings()
+
+        again = self._window()
+        self.assertEqual(again.min_chunk_spin.value(), 96)
+        self.assertEqual(again.max_retries_spin.value(), 7)
+        self.assertEqual(again.ping_interval_spin.value(), 5)
+        self.assertEqual(again.throughput_interval_spin.value(), 45)
+        self.assertEqual(again.proxy_port_spin.value(), 1099)
+
+    def test_the_downloader_starts_with_the_saved_numbers_not_the_widget_defaults(self):
+        """Showing 96 MB in a box while the engine cuts segments at 16 is the
+        same lie as the box showing 16: the download is what anyone judges."""
+        window = self._window()
+        window.min_chunk_spin.setValue(42)
+        window.max_retries_spin.setValue(9)
+        window._apply_settings()
+
+        again = self._window()
+        self.assertEqual(again.downloader.segment_size, 42 * 1024 * 1024)
+        self.assertEqual(again.downloader.max_retries, 9)
+
+    def test_a_setting_that_is_not_a_number_falls_back_to_the_default(self):
+        session.Store(folder=self.dir).save_settings({"segment_size_mb": "a lot"})
+        window = self._window()
+        self.assertEqual(window.min_chunk_spin.value(),
+                         mw.DEFAULT_SEGMENT_SIZE // (1024 * 1024))
 
 
 if __name__ == "__main__":

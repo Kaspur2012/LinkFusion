@@ -1,5 +1,5 @@
 """Edge cases: failed item (queue continues), cancel current, clear queue."""
-import sys, time, threading, os
+import sys, time, threading, os, shutil, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import logging
 logging.basicConfig(level=logging.WARNING)
@@ -7,8 +7,12 @@ from PyQt6.QtWidgets import QApplication
 from linkfusion.gui.main_window import QueueItem
 
 app = QApplication(sys.argv)
+from linkfusion import session
 from linkfusion.gui.main_window import MainWindow
-w = MainWindow()
+# The panel now remembers the list between runs, so this script needs somewhere
+# to remember it that is not the folder holding the real downloads.
+_store_dir = tempfile.mkdtemp(prefix="lf-smoke-")
+w = MainWindow(store=session.Store(folder=_store_dir))
 p = w.download_panel
 
 class FakeTask:
@@ -133,3 +137,4 @@ assert p.start_btn.isEnabled()
 print("C: clear queue = full reset  OK", flush=True)
 
 print("ALL EDGE-CASE TESTS PASSED", flush=True)
+shutil.rmtree(_store_dir, ignore_errors=True)
