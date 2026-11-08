@@ -8,11 +8,13 @@ Shows live interface monitoring, download management, and load balancing control
 import sys
 import os
 import time
+import functools
 import logging
+import logging.handlers
+import tempfile
 import threading
+import traceback
 from typing import Dict, List, Optional
-from pathlib import Path
-from datetime import datetime
 from urllib.parse import urlparse, unquote
 
 from PyQt6.QtWidgets import (
@@ -20,10 +22,10 @@ from PyQt6.QtWidgets import (
     QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView,
     QPushButton, QLabel, QLineEdit, QFileDialog, QProgressBar,
     QGroupBox, QFormLayout, QComboBox, QCheckBox, QMessageBox,
-    QStatusBar, QToolBar, QSplitter, QSpinBox, QFrame,
+    QSpinBox,
 )
-from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QSize
-from PyQt6.QtGui import QFont, QIcon, QColor, QPixmap, QPainter, QPainterPath, QAction
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QFont, QColor, QPainter, QPainterPath
 
 from linkfusion.models import LinkStatus, LinkState, DownloadTask, DownloadChunk
 from linkfusion.health import HealthMonitor
@@ -31,6 +33,111 @@ from linkfusion.downloader import ParallelDownloader
 from linkfusion.balancer import LoadBalancer, SOCKS5Proxy
 
 logger = logging.getLogger(__name__)
+
+# Statuses the downloader reports when a task is over, good or bad. Anything
+# else means somebody is still working, and the queue must not move on.
+TERMINAL_TASK_STATUSES = ("complete", "failed", "cancelled")
+
+LOG_FILENAME = "linkfusion.log"
+LOG_MAX_BYTES = 1 * 1024 * 1024
+LOG_BACKUPS = 3
+
+
+def log_file_path() -> str:
+    """Where the GUI writes its diagnostics.
+
+    The shipped build is windowed (console=False): there is no stderr, so
+    without a file every diagnostic the engine produces — including the ones
+    that explain a failure — is thrown away.
+    """
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    folder = os.path.join(base, "LinkFusion")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        return os.path.join(folder, LOG_FILENAME)
+    except OSError:
+        return os.path.join(tempfile.gettempdir(), LOG_FILENAME)
+
+
+def install_file_logging() -> str:
+    """Mirror the log into a rotating file. Returns the path used."""
+    path = log_file_path()
+    root = logging.getLogger()
+    if any(isinstance(h, logging.handlers.RotatingFileHandler) for h in root.handlers):
+        return path
+    try:
+        handler = logging.handlers.RotatingFileHandler(
+            path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
+    except OSError as e:
+        logger.warning(f"Could not open log file {path}: {e}")
+        return path
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    if not root.handlers:
+        root.setLevel(logging.INFO)
+    root.addHandler(handler)
+    return path
+
+
+_error_notice_shown = False
+
+
+def report_internal_error() -> None:
+    """Let the user know once per run that something broke, without a dialog storm."""
+    global _error_notice_shown
+    if _error_notice_shown:
+        return
+    _error_notice_shown = True
+    app = QApplication.instance()
+    if app is None:
+        return
+    for widget in app.topLevelWidgets():
+        notify_user = getattr(widget, "report_internal_error", None)
+        if callable(notify_user):
+            try:
+                notify_user()
+            except Exception:
+                logger.debug("Could not surface the error in the status bar",
+                             exc_info=True)
+            return
+
+
+def _thread_excepthook(args) -> None:
+    """Engine threads must never die quietly in a windowed build."""
+    logger.error("Unhandled error in thread %s:\n%s",
+                 getattr(args.thread, "name", "?"),
+                 "".join(traceback.format_exception(
+                     args.exc_type, args.exc_value, args.exc_traceback)))
+
+
+def safe_slot(func):
+    """Run a Qt-invoked callback without letting an exception end the process.
+
+    PyQt does not let an application recover from an exception raised by a
+    Python slot: it prints the traceback and hands the error to qFatal(), which
+    terminates the process on the spot (0xC0000409). Nothing above that can
+    catch it — not a QApplication.notify() override, not sys.excepthook, not a
+    try around app.exec() (verified against PyQt6 6.11: a raising slot aborts
+    the interpreter with and without a notify() override, whether the signal
+    comes from a click, a delivered mouse event or a QTimer). In a windowed
+    build that looks like the window vanishing mid-download, with no message.
+
+    So the guard has to sit on the Python side of the boundary, on every method
+    Qt calls back into. A user should never lose a download in progress because
+    a label was set with the wrong type.
+    """
+    label = getattr(func, "__qualname__", repr(func))
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except Exception:
+            logger.error(f"Unhandled error in {label}:\n{traceback.format_exc()}")
+            report_internal_error()
+            return None
+
+    return wrapper
 
 
 class ThroughputGraph(QWidget):
@@ -42,7 +149,7 @@ class ThroughputGraph(QWidget):
         self.setMaximumHeight(200)
         self.data_points: List[float] = []
         self.max_points = 100
-        self.max_value = 100  # Auto-scale
+        self.max_value = 1.0  # MB/s, auto-scaled to the visible window
         self.label = "Throughput (MB/s)"
         self.color = QColor(76, 175, 80)  # Green
     
@@ -50,15 +157,18 @@ class ThroughputGraph(QWidget):
         self.data_points.append(value)
         if len(self.data_points) > self.max_points:
             self.data_points = self.data_points[-self.max_points:]
-        if value > self.max_value:
-            self.max_value = value * 1.2
+        # Scale to the window being shown: a single early spike must not
+        # flatten every sample after it onto the baseline.
+        peak = max(self.data_points, default=0.0)
+        self.max_value = max(peak * 1.2, 1.0)
         self.update()
     
     def clear(self):
         self.data_points = []
-        self.max_value = 100
+        self.max_value = 1.0
         self.update()
     
+    @safe_slot
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -169,6 +279,7 @@ class InterfaceMonitorWidget(QWidget):
         self.health_monitor.on_update(lambda links: self._links_updated.emit(dict(links)))
         self._links_updated.connect(self._update_table)
     
+    @safe_slot
     def _on_include_toggle(self, link_name: str, state: int):
         """Toggle user_disabled flag on a link."""
         disabled = (state == 0)  # Qt.Unchecked = disabled
@@ -178,25 +289,30 @@ class InterfaceMonitorWidget(QWidget):
         usable = sum(1 for l in links.values() if l.is_usable)
         self.status_label.setText(f"{usable}/{len(links)} interfaces usable for bonding")
     
+    @safe_slot
     def _update_table(self, links: Dict[str, LinkStatus]):
-        # Update or add rows
-        current_names = set()
-        
-        for row in range(self.table.rowCount()):
-            name = self.table.item(row, 0).text()
-            current_names.add(name)
-            
-            if name in links:
-                link = links[name]
-                self._update_row(row, link)
-        
+        """Refresh every row, and drop rows for interfaces that have gone away."""
+        seen = set()
+        row = 0
+        while row < self.table.rowCount():
+            name_item = self.table.item(row, 0)
+            name = name_item.text() if name_item is not None else ""
+            if name not in links:
+                # Adapter disabled, dongle pulled, VPN torn down: the row used
+                # to sit there forever and kept its last known stats.
+                self.table.removeRow(row)
+                continue
+            self._update_row(row, links[name])
+            seen.add(name)
+            row += 1
+
         # Add new interfaces
         for name, link in links.items():
-            if name not in current_names:
+            if name not in seen:
                 row = self.table.rowCount()
                 self.table.insertRow(row)
                 self._update_row(row, link)
-        
+
         # Update status
         usable = sum(1 for l in links.values() if l.is_usable)
         self.status_label.setText(f"{usable}/{len(links)} interfaces usable for bonding")
@@ -237,13 +353,23 @@ class InterfaceMonitorWidget(QWidget):
         # Weight
         self.table.setItem(row, 6, QTableWidgetItem(f"{link.weight:.2f}"))
         
-        # Include checkbox
-        checkbox = QCheckBox()
+        # Include checkbox — rebuilt only when this row is a different
+        # interface, so a row shifting up after a removal cannot inherit the
+        # previous owner's checkbox (and its captured link name).
+        checkbox = self.table.cellWidget(row, 7)
+        if (not isinstance(checkbox, QCheckBox)
+                or checkbox.property("link_name") != link.name):
+            checkbox = QCheckBox()
+            checkbox.setProperty("link_name", link.name)
+            checkbox.setToolTip(f"Use {link.name} for bonded downloads")
+            checkbox.stateChanged.connect(
+                lambda state, ln=link.name: self._on_include_toggle(ln, state)
+            )
+            self.table.setCellWidget(row, 7, checkbox)
+        # Reflect what the monitor says without echoing a change back to it
+        checkbox.blockSignals(True)
         checkbox.setChecked(not link.user_disabled)
-        checkbox.stateChanged.connect(
-            lambda state, ln=link.name: self._on_include_toggle(ln, state)
-        )
-        self.table.setCellWidget(row, 7, checkbox)
+        checkbox.blockSignals(False)
 
 
 class QueueItem:
@@ -257,8 +383,6 @@ class QueueItem:
     FINISHED = "Finished"
     FAILED = "Failed"
     CANCELLED = "Cancelled"
-
-    TERMINAL = {FINISHED, FAILED, CANCELLED}
 
     def __init__(self, url: str, save_path: str):
         self.url = url
@@ -306,9 +430,15 @@ class DownloadPanel(QWidget):
         self.throughput_graph = ThroughputGraph()
         self.throughput_graph.label = "Combined Throughput (MB/s)"
         self._queue_items: List[QueueItem] = []
+        # The queue list is read by the queue worker thread and mutated by the
+        # GUI (reorder, remove, clear): every access goes through this lock.
+        self._queue_lock = threading.Lock()
         self._current_item: Optional[QueueItem] = None
         self._queue_running = False
         self._stop_event = threading.Event()
+        self._closing = False            # app is shutting down: no dialogs
+        self._generation = 0             # guards against a stale queue worker
+        self._cancel_deleted_file = True  # what Cancel did with the partial file
         self._last_error = ""
         self._setup_ui()
         self._connect_signals()
@@ -466,6 +596,7 @@ class DownloadPanel(QWidget):
         name = os.path.basename(unquote(parsed.path))
         return name or "download"
     
+    @safe_slot
     def _browse_output(self):
         current = self.output_path.text().strip()
         start_dir = os.path.dirname(current) if current else ""
@@ -475,11 +606,13 @@ class DownloadPanel(QWidget):
         filename = self._derive_filename_from_url(self.url_input.text().strip())
         self.output_path.setText(os.path.join(folder, filename))
     
+    @safe_slot
     def _clear_inputs(self):
         """Clear the URL and Save to input fields."""
         self.url_input.clear()
         self.output_path.clear()
     
+    @safe_slot
     def _add_to_queue(self):
         """Snapshot the current URL + save path as a new queue item."""
         url = self.url_input.text().strip()
@@ -494,7 +627,8 @@ class DownloadPanel(QWidget):
             return
         
         item = QueueItem(url, output)
-        self._queue_items.append(item)
+        with self._queue_lock:
+            self._queue_items.append(item)
         self._rebuild_queue_table()
     
     def _set_controls(self, active: bool):
@@ -504,6 +638,20 @@ class DownloadPanel(QWidget):
         self.pause_btn.setEnabled(active)
         self.cancel_btn.setEnabled(active)
     
+    def _snapshot_items(self) -> List[QueueItem]:
+        """A stable copy of the queue, safe to use while the worker runs."""
+        with self._queue_lock:
+            return list(self._queue_items)
+
+    def _show_status(self, message: str, msecs: int = 8000):
+        """Report on the window's status bar (this panel has none of its own)."""
+        logger.info(message)
+        window = self.window()
+        bar = window.statusBar() if hasattr(window, "statusBar") else None
+        if bar is not None:
+            bar.showMessage(message, msecs)
+
+    @safe_slot
     def _start_queue(self):
         """Start processing the queue (one file at a time, in order)."""
         if self._queue_running:
@@ -514,10 +662,11 @@ class DownloadPanel(QWidget):
             url = self.url_input.text().strip()
             output = self.output_path.text().strip()
             if url and output:
-                self._queue_items.append(QueueItem(url, output))
+                with self._queue_lock:
+                    self._queue_items.append(QueueItem(url, output))
                 self._rebuild_queue_table()
         
-        if not any(i.status == QueueItem.QUEUED for i in self._queue_items):
+        if not any(i.status == QueueItem.QUEUED for i in self._snapshot_items()):
             QMessageBox.information(
                 self, "Queue",
                 "No queued items to start.\nEnter a URL and click 'Add to queue' first."
@@ -525,55 +674,93 @@ class DownloadPanel(QWidget):
             return
         
         self._stop_event.clear()
+        with self._queue_lock:
+            # A run that is still winding down (Clear Queue then Start again,
+            # for instance) must not report its result onto the new run.
+            self._generation += 1
+            gen = self._generation
+        self._cancel_deleted_file = True
         self._set_controls(True)
-        t = threading.Thread(target=self._queue_worker, daemon=True)
+        t = threading.Thread(target=self._queue_worker, name="queue-worker",
+                             daemon=True, args=(gen,))
         t.start()
     
-    def _queue_worker(self):
+    def _queue_worker(self, generation: int):
         """Background thread: process queued items one at a time, in order."""
-        while not self._stop_event.is_set():
-            item = next(
-                (i for i in self._queue_items if i.status == QueueItem.QUEUED), None
-            )
-            if item is None:
-                break
-            
-            item.status = QueueItem.DOWNLOADING
-            self._current_item = item
-            self._item_started.emit()
-            self._item_status.emit(item)
-            
-            task = self.downloader.create_task(item.url, item.save_path)
-            self.current_task = task
-            self.downloader.run(task)
-            
-            # Wait for terminal state
+        try:
             while (not self._stop_event.is_set()
-                   and task.status not in ("complete", "failed", "cancelled")):
-                time.sleep(0.2)
-            
-            if self._stop_event.is_set():
-                break  # forced stop (Clear Queue / app close)
-            
-            item.total_size = task.total_size
-            item.downloaded = task.total_downloaded
-            if task.status == "complete":
-                item.status = QueueItem.FINISHED
-            elif task.status == "cancelled":
-                item.status = QueueItem.CANCELLED
+                   and self._generation == generation):
+                with self._queue_lock:
+                    item = next(
+                        (i for i in self._queue_items if i.status == QueueItem.QUEUED),
+                        None
+                    )
+                    if item is not None:
+                        # Claimed here, under the lock: a remove or a reorder
+                        # on the GUI thread cannot slip in between picking the
+                        # item and marking it as started.
+                        item.status = QueueItem.DOWNLOADING
+                        item.error = ""
+                if item is None:
+                    break
+
+                self._current_item = item
+                self._last_error = ""
+                self._item_started.emit()
+                self._queue_rebuild.emit()
+
+                try:
+                    task = self.downloader.create_task(item.url, item.save_path)
+                    self.current_task = task
+                    self.downloader.run(task)
+                except Exception as e:
+                    # Nothing an item can do is allowed to kill this thread:
+                    # if it did, the queue would sit there with the item
+                    # spinning and Start disabled for the rest of the session.
+                    logger.exception(f"Could not start download: {item.url}")
+                    item.status = QueueItem.FAILED
+                    item.error = str(e) or e.__class__.__name__
+                    self._queue_rebuild.emit()
+                    continue
+
+                # Wait for terminal state
+                while (not self._stop_event.is_set()
+                       and self._generation == generation
+                       and task.status not in TERMINAL_TASK_STATUSES):
+                    time.sleep(0.2)
+                
+                if self._stop_event.is_set() or self._generation != generation:
+                    break  # forced stop (Clear Queue / app close / restarted)
+                
+                with self._queue_lock:
+                    item.total_size = task.total_size
+                    item.downloaded = task.total_downloaded
+                    if task.status == "complete":
+                        item.status = QueueItem.FINISHED
+                    elif task.status == "cancelled":
+                        item.status = QueueItem.CANCELLED
+                    else:
+                        item.status = QueueItem.FAILED
+                        if not item.error:
+                            item.error = self._last_error or "Download failed"
+
+                self._queue_rebuild.emit()
+                self._item_progress.emit(item)
+        except Exception:
+            logger.exception("Queue worker crashed")
+        finally:
+            # Queue exhausted or forced stop: re-enable the controls. This is
+            # in a finally so a crash cannot leave the panel stuck on
+            # 'Downloading' with Start and Cancel dead.
+            if self._generation != generation:
+                logger.info("Queue worker superseded by a newer run; staying quiet")
             else:
-                item.status = QueueItem.FAILED
-                if not item.error:
-                    item.error = self._last_error or "Download failed"
-            
-            self._item_status.emit(item)
-            self._item_progress.emit(item)
-        
-        # Queue exhausted or forced stop: re-enable the controls
-        finished = sum(1 for i in self._queue_items if i.status == QueueItem.FINISHED)
-        total = len(self._queue_items)
-        self._queue_finished.emit(f"Queue finished: {finished}/{total} completed")
+                items = self._snapshot_items()
+                finished = sum(1 for i in items if i.status == QueueItem.FINISHED)
+                self._queue_finished.emit(
+                    f"Queue finished: {finished}/{len(items)} completed")
     
+    @safe_slot
     def _toggle_pause(self):
         """Toggle between pause and resume for the current download."""
         if not self.current_task:
@@ -581,22 +768,36 @@ class DownloadPanel(QWidget):
         
         item = self._current_item
         if self.current_task.status == "paused":
-            self.downloader.resume(self.current_task)
-            self.pause_btn.setText("Pause")
+            if not self.downloader.resume(self.current_task):
+                # Stopped by another route (Cancel, Clear) since we drew the
+                # button: don't pretend the download is running again.
+                logger.info("Resume refused: download is no longer active")
+                self.pause_btn.setText("Pause")
+                self._show_status("Nothing to resume — that download has ended")
+                return
+            self.pause_btn.setText("Pause")   # next click pauses again
             if item:
                 item.status = QueueItem.DOWNLOADING
         else:
-            self.downloader.pause(self.current_task)
-            self.pause_btn.setText("Resume")
+            if not self.downloader.pause(self.current_task):
+                logger.info("Pause refused: download is not active")
+                self.pause_btn.setText("Pause")
+                self._show_status("Nothing to pause — that download has ended")
+                return
+            self.pause_btn.setText("Resume")  # next click resumes
             if item:
                 item.status = QueueItem.PAUSED
         
         if item:
             self._item_status.emit(item)
     
+    @safe_slot
     def _cancel_download(self):
         """Cancel the current download only; the rest of the queue continues."""
         if not self.current_task:
+            return
+        if self.current_task.status in TERMINAL_TASK_STATUSES:
+            self._show_status("That download has already ended")
             return
         
         reply = QMessageBox.question(
@@ -608,27 +809,43 @@ class DownloadPanel(QWidget):
         )
         
         if reply == QMessageBox.StandardButton.Yes:
+            self._cancel_deleted_file = True
             self.downloader.cancel(self.current_task, delete_file=True)
             # The queue worker detects the cancelled state and moves on
     
+    @safe_slot
     def _clear_queue(self):
         """Full reset: stop the current download and remove all queue items."""
-        if self.current_task and self.current_task.status in ("downloading", "paused"):
-            self.downloader.cancel(self.current_task, delete_file=True)
         self._stop_event.set()
-        self._queue_items = []
-        self._current_item = None
+        with self._queue_lock:
+            self._queue_items = []
+            self._current_item = None
+        task = self.current_task
+        if task is not None and task.status not in TERMINAL_TASK_STATUSES:
+            self._cancel_deleted_file = True
+            self.downloader.cancel(task, delete_file=True)
         self._set_controls(False)
+        self.pause_btn.setText("Pause")
         self._rebuild_queue_table()
     
     def _shutdown(self):
         """Stop the queue and current download quietly (app close)."""
+        # Close first: a modal dialog opened from a callback while the window
+        # is being torn down would block the exit on a button nobody can see.
+        self._closing = True
         self._stop_event.set()
-        if self.current_task and self.current_task.status in ("downloading", "paused"):
-            self.downloader.cancel(self.current_task, delete_file=False)
+        task = self.current_task
+        if task is not None and task.status not in TERMINAL_TASK_STATUSES:
+            # Keep what was downloaded: the .part sidecar stays on disk (the
+            # destination name was never created, so nothing is faked).
+            self._cancel_deleted_file = False
+            self.downloader.cancel(task, delete_file=False)
         self._set_controls(False)
     
+    @safe_slot
     def _on_progress(self, task: DownloadTask):
+        if task is not self.current_task:
+            return  # a callback from the download that just ended
         progress = int(task.progress * 100)
         self.progress_bar.setValue(progress)
         
@@ -661,6 +878,7 @@ class DownloadPanel(QWidget):
             self._current_item.downloaded = task.total_downloaded
             self._item_progress.emit(self._current_item)
     
+    @safe_slot
     def _on_chunk_complete(self, chunk: DownloadChunk):
         if self.current_task:
             self._update_chunk_table(self.current_task)
@@ -679,21 +897,28 @@ class DownloadPanel(QWidget):
     }
     
     def _find_row(self, item: QueueItem) -> int:
+        """Row index of an item by identity, or -1 if it has left the queue."""
+        with self._queue_lock:
+            return self._find_row_locked(item)
+
+    def _find_row_locked(self, item: QueueItem) -> int:
         for i, it in enumerate(self._queue_items):
             if it is item:
                 return i
         return -1
     
+    @safe_slot
     def _rebuild_queue_table(self):
-        self.queue_table.setRowCount(len(self._queue_items))
+        items = self._snapshot_items()
+        self.queue_table.setRowCount(len(items))
         
-        if self._queue_items:
-            queued = sum(1 for i in self._queue_items if i.status == QueueItem.QUEUED)
-            self.queue_count_label.setText(f"{len(self._queue_items)} items ({queued} queued)")
+        if items:
+            queued = sum(1 for i in items if i.status == QueueItem.QUEUED)
+            self.queue_count_label.setText(f"{len(items)} items ({queued} queued)")
         else:
             self.queue_count_label.setText("empty")
         
-        for row, item in enumerate(self._queue_items):
+        for row, item in enumerate(items):
             self._fill_item_row(row, item)
     
     def _fill_item_row(self, row: int, item: QueueItem):
@@ -748,6 +973,7 @@ class DownloadPanel(QWidget):
         bl.addStretch()
         self.queue_table.setCellWidget(row, 3, btns)
     
+    @safe_slot
     def _on_item_status(self, item: QueueItem):
         row = self._find_row(item)
         if row == -1:
@@ -767,6 +993,7 @@ class DownloadPanel(QWidget):
                 buttons[0].setEnabled(item.status == QueueItem.QUEUED)
                 buttons[1].setEnabled(item.status == QueueItem.QUEUED)
     
+    @safe_slot
     def _on_item_progress(self, item: QueueItem):
         row = self._find_row(item)
         if row == -1:
@@ -776,50 +1003,81 @@ class DownloadPanel(QWidget):
             prog_item.setText(item.progress_text())
             prog_item.setToolTip(item.error)
     
+    @safe_slot
     def _on_item_started(self):
         """A new queue item began downloading: reset per-file widgets."""
         self.progress_bar.setValue(0)
         self.pause_btn.setText("Pause")
         self.throughput_graph.clear()
         self.chunk_table.setRowCount(0)
+        # Otherwise the previous file's speed, ETA and size stay on screen
+        # while this one is still doing its HEAD request.
+        self.speed_label.setText("Speed: --")
+        self.eta_label.setText("ETA: --")
+        self.size_label.setText("Size: --")
+        self.segments_label.setText("Segments: --")
     
+    @safe_slot
     def _on_queue_finished(self, message: str):
         self._set_controls(False)
         self.pause_btn.setText("Pause")
+        self._rebuild_queue_table()
+        self._show_status(message)
     
+    @safe_slot
     def _on_move_item(self, item: QueueItem, delta: int):
         """Move a queued item up/down. Only queued items can be reordered."""
         if item.status != QueueItem.QUEUED:
             return
-        idx = self._find_row(item)
-        new_idx = idx + delta
-        if 0 <= new_idx < len(self._queue_items):
-            if self._queue_items[new_idx].status == QueueItem.QUEUED:
-                self._queue_items[idx], self._queue_items[new_idx] = (
-                    self._queue_items[new_idx], self._queue_items[idx]
-                )
-                self._rebuild_queue_table()
-    
-    def _on_delete_item(self, item: QueueItem):
-        """Remove an item. Deleting the active item cancels its download."""
-        if item is self._current_item:
-            if self.current_task and self.current_task.status in ("downloading", "paused"):
-                self.downloader.cancel(self.current_task, delete_file=True)
-            self._current_item = None
-        if item in self._queue_items:
-            self._queue_items.remove(item)
+        with self._queue_lock:
+            idx = self._find_row_locked(item)
+            new_idx = idx + delta
+            if idx == -1 or not (0 <= new_idx < len(self._queue_items)):
+                return
+            if self._queue_items[new_idx].status != QueueItem.QUEUED:
+                return
+            self._queue_items[idx], self._queue_items[new_idx] = (
+                self._queue_items[new_idx], self._queue_items[idx]
+            )
         self._rebuild_queue_table()
     
+    @safe_slot
+    def _on_delete_item(self, item: QueueItem):
+        """Remove an item. Deleting the active item cancels its download."""
+        current = item is self._current_item
+        with self._queue_lock:
+            if item in self._queue_items:
+                self._queue_items.remove(item)
+            if current:
+                item.status = QueueItem.CANCELLED
+                self._current_item = None
+        if current:
+            task = self.current_task
+            if task is not None and task.status not in TERMINAL_TASK_STATUSES:
+                self._cancel_deleted_file = True
+                # Cancelling joins worker threads: never do that holding the
+                # queue lock, or the queue worker could deadlock against us.
+                self.downloader.cancel(task, delete_file=True)
+        self._rebuild_queue_table()
+    
+    @safe_slot
     def _on_complete(self, task: DownloadTask):
+        if self._closing:
+            # Cancelling the last download on the way out reports through this
+            # same callback; a modal here would block the exit on a dialog
+            # whose parent window is already gone.
+            return
         if self._queue_running:
             # Queue worker drives item transitions; keep the old modal
             # behavior only for a single-item queue.
-            if len(self._queue_items) == 1:
-                item = self._queue_items[0]
+            if len(self._snapshot_items()) == 1:
                 if task.status == "cancelled":
+                    kept = ("Partial file deleted."
+                            if self._cancel_deleted_file
+                            else f"Partial data kept:\n{task.write_path}")
                     QMessageBox.information(
                         self, "Download Cancelled",
-                        f"Download cancelled.\nPartial file deleted.\n\n"
+                        f"Download cancelled.\n{kept}\n\n"
                         f"Downloaded: {task.total_downloaded / (1024*1024):.1f} MB"
                     )
                 else:
@@ -832,18 +1090,27 @@ class DownloadPanel(QWidget):
             return
         # No queue active (safety fallback)
         self._set_controls(False)
-        self.progress_bar.setValue(100)
+        self.pause_btn.setText("Pause")
+        # A cancelled download is not 100% done
+        self.progress_bar.setValue(min(100, int(task.progress * 100)))
     
+    @safe_slot
     def _on_error(self, task: DownloadTask, error: str):
         self._last_error = error
         if self._current_item is not None and task is self.current_task:
             self._current_item.error = error
             self._item_progress.emit(self._current_item)
         
+        self.pause_btn.setText("Pause")
+        self._show_status(f"Download failed: {error}", 12000)
+        
+        if self._closing:
+            return
+        
         if self._queue_running:
             # Multi-item: stay quiet, the row shows the error.
             # Single item: keep the old modal.
-            if len(self._queue_items) == 1:
+            if len(self._snapshot_items()) == 1:
                 QMessageBox.critical(self, "Download Failed", error)
             return
         
@@ -1000,9 +1267,11 @@ class MainWindow(QMainWindow):
         dl_layout = QFormLayout()
         
         self.max_retries_spin = QSpinBox()
-        self.max_retries_spin.setRange(0, 10)
+        # A download must always attempt each segment at least once; 0 here
+        # used to mean "give up without a real retry".
+        self.max_retries_spin.setRange(1, 10)
         self.max_retries_spin.setValue(3)
-        dl_layout.addRow("Max Retries per Chunk:", self.max_retries_spin)
+        dl_layout.addRow("Max Retries per Segment:", self.max_retries_spin)
         
         self.min_chunk_spin = QSpinBox()
         self.min_chunk_spin.setRange(1, 256)
@@ -1040,29 +1309,52 @@ class MainWindow(QMainWindow):
         layout.addStretch()
         return widget
     
+    @safe_slot
     def _apply_settings(self):
-        self.downloader.max_retries = self.max_retries_spin.value()
+        self.downloader.max_retries = max(1, self.max_retries_spin.value())
         self.downloader.segment_size = self.min_chunk_spin.value() * 1024 * 1024
         self.health_monitor.check_interval = self.ping_interval_spin.value()
         self.health_monitor.throughput_interval = self.throughput_interval_spin.value()
-        
-        # Wire up mode selector
-        mode = self.mode_combo.currentText()
-        if "Proxy" in mode or "Both" in mode:
-            if not self.socks_proxy._running:
-                if self.socks_proxy.start():
-                    self._update_proxy_status()
-                else:
-                    QMessageBox.warning(self, "Proxy Unavailable",
-                        f"Could not bind SOCKS5 proxy to port {self.socks_proxy.port} "
-                        "(likely already in use). Change the port and retry.")
-        else:
-            if self.socks_proxy._running:
-                self.socks_proxy.stop()
-                self._update_proxy_status()
-        
+
+        self._apply_proxy_mode()
         self.statusBar().showMessage("Settings applied")
-    
+
+    def _apply_proxy_mode(self, startup: bool = False):
+        """Bring the proxy in line with the Operation Mode and Port fields.
+
+        Both used to be half-wired: the port only took effect via 'Restart
+        Proxy', and the mode was ignored until the first Apply, so the app
+        bound port 1080 on every start whatever the user had chosen.
+        """
+        want_proxy = "Proxy" in self.mode_combo.currentText() or \
+            "Both" in self.mode_combo.currentText()
+        port = self.proxy_port_spin.value()
+
+        if want_proxy:
+            if not self.socks_proxy.is_running:
+                self.socks_proxy.port = port
+                started = self.socks_proxy.start()
+            elif port != self.socks_proxy.port:
+                self.socks_proxy.stop()
+                self.socks_proxy.port = port
+                started = self.socks_proxy.start()
+            else:
+                started = True
+            if not started:
+                message = (f"Could not bind SOCKS5 proxy to port {port} "
+                           "(likely already in use). Change the port and retry.")
+                if startup:
+                    # A proxy that cannot listen is not a reason to refuse to
+                    # open the window: downloads work without it.
+                    self.statusBar().showMessage(f"Warning: {message}", 12000)
+                else:
+                    QMessageBox.warning(self, "Proxy Unavailable", message)
+        elif self.socks_proxy.is_running:
+            self.socks_proxy.stop()
+
+        self._update_proxy_status()
+
+    @safe_slot
     def _restart_proxy(self):
         """Restart proxy with new port."""
         new_port = self.proxy_port_spin.value()
@@ -1072,6 +1364,7 @@ class MainWindow(QMainWindow):
             self._update_proxy_status()
             self.statusBar().showMessage(f"Proxy restarted on port {new_port}")
         else:
+            self._update_proxy_status()
             QMessageBox.warning(self, "Proxy Unavailable",
                 f"Could not bind SOCKS5 proxy to port {new_port} "
                 "(likely already in use). Try a different port.")
@@ -1079,7 +1372,7 @@ class MainWindow(QMainWindow):
     
     def _update_proxy_status(self):
         """Update the proxy status label."""
-        if self.socks_proxy._running:
+        if self.socks_proxy.is_running:
             self.proxy_status_label.setText(
                 f"🟢 Running on 127.0.0.1:{self.socks_proxy.port}"
             )
@@ -1091,34 +1384,64 @@ class MainWindow(QMainWindow):
     def _start_monitoring(self):
         self.health_monitor.start()
         self.load_balancer.start()
-        if not self.socks_proxy.start():
-            self._update_proxy_status()
-            # Non-fatal — app can still run without proxy
-            self.statusBar().showMessage(
-                "Warning: SOCKS5 proxy failed to start (port in use)"
-            )
-        self._update_proxy_status()
-    
+        # Respect the Operation Mode the window opens with, rather than
+        # binding a local proxy port before the user asked for one.
+        self._apply_proxy_mode(startup=True)
+
+    def report_internal_error(self):
+        """Called when an unexpected error is caught on our behalf."""
+        self.statusBar().showMessage(
+            f"An internal error was caught and logged - see {log_file_path()}",
+            20000)
+
+    @safe_slot
     def closeEvent(self, event):
+        """Stop every background thread, with a bounded worst case."""
+        self.statusBar().showMessage("Shutting down...")
+        logger.info("Window closing: stopping download queue, monitor, balancer, proxy")
         self.download_panel._shutdown()
-        self.health_monitor.stop()
-        self.load_balancer.stop()
-        self.socks_proxy.stop()
+        # One component failing to stop must not skip the others: a leaked
+        # proxy port is worse than a slow exit.
+        for name, stop in (("health monitor", self.health_monitor.stop),
+                           ("load balancer", self.load_balancer.stop),
+                           ("SOCKS5 proxy", self.socks_proxy.stop)):
+            try:
+                stop()
+            except Exception:
+                logger.exception(f"Error stopping the {name}")
+        logger.info("Shutdown complete")
         event.accept()
 
 
 def run_gui():
     """Launch the GUI application."""
+    log_path = install_file_logging()
+    threading.excepthook = _thread_excepthook
+    sys.excepthook = _gui_excepthook
+    logger.info(f"LinkFusion GUI starting (log: {log_path})")
+
     app = QApplication(sys.argv)
     app.setStyle("Fusion")  # Cross-platform style
     
-    # Set application icon (if available)
-    # app.setWindowIcon(QIcon("resources/icon.png"))
-    
-    window = MainWindow()
+    try:
+        window = MainWindow()
+    except Exception:
+        logger.exception("LinkFusion could not start")
+        QMessageBox.critical(
+            None, "LinkFusion",
+            "LinkFusion could not start.\n\n"
+            f"Details were written to the log file:\n{log_path}")
+        sys.exit(1)
+
     window.show()
     
     sys.exit(app.exec())
+
+
+def _gui_excepthook(etype, value, tb):
+    """Last resort for anything raised outside event delivery (startup)."""
+    logger.critical("Unhandled error:\n%s",
+                    "".join(traceback.format_exception(etype, value, tb)))
 
 
 if __name__ == "__main__":

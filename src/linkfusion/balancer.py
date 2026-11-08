@@ -306,6 +306,11 @@ class SOCKS5Proxy:
         self._active_clients: set = set()  # Track (client_sock, upstream_sock) pairs
         self._clients_lock = threading.Lock()
     
+    @property
+    def is_running(self) -> bool:
+        """Whether the proxy is listening. Public so callers need not touch _running."""
+        return self._running
+    
     def start(self) -> bool:
         """Start the SOCKS5 proxy server. Returns True on success."""
         if self._running:
