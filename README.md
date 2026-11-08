@@ -4,21 +4,23 @@ A Windows application that combines multiple internet connections for faster agg
 
 ## Features
 
-- **Parallel Segmented Downloading** — Split single file downloads across multiple connections using HTTP Range requests. This delivers TRUE combined throughput (no server needed).
+- **Parallel Segmented Downloading** — Split a single file download into fixed-size segments (16 MB by default) fetched with HTTP Range requests and combined into one file. This delivers TRUE combined throughput across all usable interfaces.
+- **Live Work-Stealing** — Segments sit in a shared queue and each link runs one worker that pulls the next segment, so faster links naturally finish more work; idle workers can steal the tail of a slow in-progress segment.
 - **SOCKS5 Proxy Load Balancer** — Local SOCKS5 proxy that distributes client connections across available NICs. Point browsers/apps at `127.0.0.1:1080` for balanced traffic.
-- **Live Interface Monitoring** — Real-time latency, packet loss, and throughput per interface.
-- **Smart Weighting** — Faster links get bigger download chunks and more proxy connections.
-- **Automatic Failover** — Chunks and connections reassigned when a link drops.
+- **Live Interface Monitoring** — Real-time latency, packet loss (sliding window), and estimated throughput per interface.
+- **Load-Aware Assignment** — The downloader self-balances through the segment queue; the proxy scores each link by measured throughput, latency, and current flow count.
+- **Automatic Failover** — Failed segments are retried and handed off to other links (with a bounded number of hand-offs so a task always terminates); a link that goes down parks its worker and is re-adopted mid-download when it comes back.
 
 ## Requirements
 
 - Windows 10/11
 - Python 3.10+
+- Dependencies (see `requirements.txt`): PyQt6, requests, psutil
 
 ## Setup
 
 ```bash
-cd D:\pi_project\LinkFusion
+cd LinkFusion
 python -m venv venv
 venv\Scripts\activate
 pip install -r requirements.txt
@@ -27,23 +29,52 @@ pip install -r requirements.txt
 ## Usage
 
 ### GUI Mode (default)
+
 ```bash
 python main.py
 ```
 
-### CLI Mode
+The GUI starts the health monitor, the load balancer, and the SOCKS5 proxy (on `127.0.0.1:1080`) automatically. It has three tabs:
+
+- **📡 Interfaces** — per-interface table (state, latency, packet loss, throughput) with live throughput graphs.
+- **⬇ Download Accelerator** — URL input, save-path picker, download queue, progress, live speed/ETA, and a per-segment status table.
+- **⚙ Settings** — operation mode (Download Accelerator / SOCKS5 Proxy / Both), proxy port with a *Restart Proxy* button, retries per segment, segment size (1–256 MB, default 16), ping interval, and throughput probe interval.
+
+### Download Queue
+
+The Download Accelerator tab is queue-driven:
+
+- Enter a URL and save path and click **Add to queue** to add as many items as you like.
+- **Start Queue** processes the items **sequentially, one file at a time, in queue order** (it auto-adds the current inputs if the queue is empty).
+- **Pause/Resume** pauses the *current* download; workers finish the block in flight and wait.
+- **Cancel Current** cancels only the current download — the rest of the queue continues.
+- Queued items can be reordered (up/down) or removed individually; **Clear Queue** stops the current download and empties the queue.
+
+### Command line
+
+Everything after `--cli` is forwarded to the LinkFusion CLI (which supports the `nics`, `download`, `monitor`, and `proxy` subcommands):
+
 ```bash
 # List network interfaces
 python main.py --cli nics
 
-# Download with parallel connections
+# Download with parallel connections (-o is optional)
 python main.py --cli download "https://example.com/file.zip" -o output.zip
 
-# Run SOCKS5 proxy for load balancing
+# Monitor interfaces for 60 seconds (-d is optional, default 60)
+python main.py --cli monitor -d 60
+
+# Run the SOCKS5 proxy for load balancing (-p is optional, default 1080)
 python main.py --cli proxy -p 1080
 
-# Monitor interfaces in real-time
-python main.py --cli monitor -d 60
+# Show the CLI's own help (subcommands and options)
+python main.py --cli
+```
+
+You can also run the built-in live check that fetches the same URL through two NICs and verifies source-IP binding:
+
+```bash
+python main.py --test
 ```
 
 ### SOCKS5 Proxy
@@ -91,33 +122,54 @@ Configure browsers or applications to use SOCKS5 proxy at `127.0.0.1:1080`. All 
 | `models.py` | `LinkStatus`, `DownloadChunk`, `DownloadTask` data classes |
 | `nic.py` | NIC discovery (psutil), socket binding, HTTP(S) via `requests` with source-IP adapter |
 | `health.py` | Background interface health monitoring (TCP ping + throughput probes) |
-| `downloader.py` | Parallel segmented downloader with HTTP Range support |
+| `downloader.py` | Parallel segmented downloader: shared segment queue, work-stealing, pause/resume |
 | `balancer.py` | Flow-level load balancer + SOCKS5 proxy server |
-| `cli.py` | Command-line interface |
+| `cli.py` | Command-line interface (`nics`, `download`, `monitor`, `proxy`) |
 | `gui/main_window.py` | PyQt6 graphical interface |
 
 ## Testing
 
+Plain `unittest` — no pytest, no conftest:
+
 ```bash
-python tests/test_linkfusion.py -v
+# Work-stealing / segment-splitting unit tests (offline, no network)
+python tests\test_work_stealing.py
+
+# Engine resilience suite: segment termination, pause/resume,
+# proxy idle survival (offline, no admin rights, no real NICs)
+python tests\test_resilience.py
 ```
+
+There are also two in-process GUI smoke scripts for the download queue (`tests\smoke_queue_gui.py`, `tests\smoke_queue_edges.py`); they build the real window with a scripted downloader and require PyQt6 (set `QT_QPA_PLATFORM=offscreen` to run without a visible window).
 
 ## How It Works
 
 ### Parallel Downloading (True Combined Speed)
-1. `HEAD` request gets file size and checks `Accept-Ranges: bytes` support
-2. File is split into chunks weighted by each link's measured throughput
-3. Each chunk downloads via a socket bound to a specific NIC's IP
-4. Chunks written at correct offsets in a pre-allocated output file
-5. Failed chunks automatically retried on other links
+1. `HEAD` request gets the file size and checks `Accept-Ranges: bytes` support
+2. The file is split into fixed-size segments (default 16 MB) placed in a shared work queue
+3. Each usable link gets one worker thread that pulls segments from the queue — faster links naturally complete more segments; idle workers can steal the tail of an in-progress segment
+4. Each segment is fetched via a `requests` session bound to a specific NIC's source IP and written at its offset in a pre-allocated `.linkfusion.part` file
+5. A failed segment is retried on the same link, then handed off to other links; after a bounded number of hand-offs it fails permanently so the task always reaches a terminal state
+6. On success the `.part` file is renamed to the final name; if the server ignores `Range`, the download falls back to a single connection on the best link
 
 ### SOCKS5 Proxy Balancing
 1. Proxy listens on `127.0.0.1:1080`
 2. Client connects, SOCKS5 handshake performed
-3. Load balancer picks best NIC based on current load + health
+3. Load balancer picks the best NIC based on current load + health (sticky per 5-tuple, so a flow keeps its NIC)
 4. Upstream connection opened via socket bound to that NIC's IP
 5. Data bridged between client and upstream
 
+## Known Limitations
+
+- **Windows-only.** NIC discovery (psutil with a PowerShell `Get-NetAdapter` fallback) and source-IP socket binding are written for Windows.
+- **Segmented downloading is plain HTTP/HTTPS Range requests.** A server that ignores `Range` (no `Accept-Ranges: bytes`, or a non-`206` answer to a ranged request) degrades the download to a single connection.
+- **The SOCKS5 proxy supports `CONNECT` over IPv4 only** (IPv4 and hostname targets; IPv6 is rejected with a reply, and `BIND`/`UDP ASSOCIATE` are not supported).
+- **No resuming across app restarts.** Pause/resume works only while the app is running. Closing the app mid-download leaves a `<name>.linkfusion.part` partial file next to the destination; it is renamed to the final name on completion and deleted when a download is cancelled. The `.part` file is not picked up again.
+- **Multiple NICs need per-link routing.** Binding a socket to an adapter's source IP does not change the routing decision; each link needs its own default gateway/policy-route setup, otherwise sockets bound to that adapter cannot reach the internet and their segments simply fail over to the links that can.
+- **Proxy connections on a dead link are not migrated.** When a link drops, new connections are assigned elsewhere, but an already-established TCP socket stays where it was — the application must reconnect.
+- **The prebuilt `.exe` under `dist\` is a snapshot** of an older build. Rebuild after code changes with `pyinstaller linkfusion.spec` (produces `dist\LinkFusion\LinkFusion.exe`).
+- The CLI progress bar uses block-drawing characters that cannot be encoded on a legacy Windows console codepage (e.g. cp1252); the download still works, only the progress printout fails on such consoles.
+
 ## License
 
-MIT
+MIT — see the [LICENSE](LICENSE) file.

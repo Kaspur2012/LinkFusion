@@ -40,5 +40,8 @@ test_download.bin
 *.zip
 *.iso
 
+# Download partials (written next to the destination file while downloading)
+*.linkfusion.part
+
 # Logs
 *.log
