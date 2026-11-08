@@ -31,7 +31,7 @@ from PyQt6.QtGui import QFont, QColor, QPainter, QPainterPath
 from linkfusion.models import LinkStatus, LinkState, DownloadTask, DownloadChunk
 from linkfusion.health import HealthMonitor
 from linkfusion.downloader import (
-    ParallelDownloader,
+    ParallelDownloader, DEFAULT_SEGMENT_SIZE,
     LINK_DOWNLOADING, LINK_IDLE, LINK_PARKED, LINK_DONE, LINK_STOPPED,
 )
 from linkfusion.balancer import LoadBalancer, SOCKS5Proxy
@@ -42,9 +42,10 @@ logger = logging.getLogger(__name__)
 # else means somebody is still working, and the queue must not move on.
 TERMINAL_TASK_STATUSES = ("complete", "failed", "cancelled")
 
-# How long a link may move no bytes at all and still be called active. Longer
-# than a 16 MB segment boundary on a slow line and longer than the 0.5 s
-# reporting tick, shorter than a dead socket going unnoticed.
+# How long a link may move no bytes at all and still be called active. Bytes
+# are credited every 1 MB, so this only has to outlast the gap between two
+# credits — 5 s covers a link crawling below ~200 KB/s, and is far shorter than
+# a dead socket going unnoticed for the length of a segment.
 LINK_STALL_SECONDS = 5.0
 
 LOG_FILENAME = "linkfusion.log"
@@ -1358,7 +1359,7 @@ class MainWindow(QMainWindow):
         
         self.min_chunk_spin = QSpinBox()
         self.min_chunk_spin.setRange(1, 256)
-        self.min_chunk_spin.setValue(16)
+        self.min_chunk_spin.setValue(DEFAULT_SEGMENT_SIZE // (1024 * 1024))
         self.min_chunk_spin.setSuffix(" MB")
         dl_layout.addRow("Segment Size (work unit):", self.min_chunk_spin)
         

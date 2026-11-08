@@ -4,7 +4,7 @@ A Windows application that combines multiple internet connections for faster agg
 
 ## Features
 
-- **Parallel Segmented Downloading** — Split a single file download into fixed-size segments (16 MB by default) fetched with HTTP Range requests and combined into one file. This delivers TRUE combined throughput across all usable interfaces.
+- **Parallel Segmented Downloading** — Split a single file download into fixed-size segments (96 MB by default) fetched with HTTP Range requests and combined into one file. This delivers TRUE combined throughput across all usable interfaces.
 - **Live Work-Stealing** — Segments sit in a shared queue and each link runs one worker that pulls the next segment, so faster links naturally finish more work; idle workers can steal the tail of a slow in-progress segment.
 - **SOCKS5 Proxy Load Balancer** — Local SOCKS5 proxy that distributes client connections across available NICs. Point browsers/apps at `127.0.0.1:1080` for balanced traffic.
 - **Live Interface Monitoring** — Real-time latency, packet loss (sliding window), and estimated throughput per interface.
@@ -39,7 +39,7 @@ The GUI starts the health monitor and the load balancer automatically. The SOCKS
 
 - **📡 Interfaces** — per-interface table (state, latency, packet loss, throughput) with live throughput graphs, and an *Include* checkbox that takes an interface out of rotation.
 - **⬇ Download Accelerator** — URL input, save-path picker, download queue, progress, live speed/ETA, and a per-segment status table.
-- **⚙ Settings** — operation mode (Download Accelerator / SOCKS5 Proxy / Both), proxy port with a *Restart Proxy* button, retries per segment, segment size (1–256 MB, default 16), ping interval, and throughput probe interval. *Apply Settings* applies the mode and port immediately; no restart needed.
+- **⚙ Settings** — operation mode (Download Accelerator / SOCKS5 Proxy / Both), proxy port with a *Restart Proxy* button, retries per segment, segment size (1–256 MB, default 96), ping interval, and throughput probe interval. *Apply Settings* applies the mode and port immediately; no restart needed.
 
 Anything the GUI does unexpectedly is written to `%LOCALAPPDATA%\LinkFusion\linkfusion.log` (rotating, 1 MB × 3) — the windowed build has no console, so that file is where a download's retries and any internal error end up.
 
@@ -167,7 +167,7 @@ There are also two in-process GUI smoke scripts for the download queue (`tests\s
 
 ### Parallel Downloading (True Combined Speed)
 1. `HEAD` request gets the file size and checks `Accept-Ranges: bytes` support
-2. The file is split into fixed-size segments (default 16 MB) placed in a shared work queue
+2. The file is split into fixed-size segments (default 96 MB) placed in a shared work queue
 3. Each usable link gets one worker thread that pulls segments from the queue — faster links naturally complete more segments; idle workers can steal the tail of an in-progress segment
 4. Each segment is fetched via a `requests` session bound to a specific NIC's source IP and written at its offset in the `.linkfusion.part` file, which grows as segments land — extending it to the full size up front would mean writing that many zeros before the first byte arrives
 5. A failed segment is retried on the same link, then handed off to other links; after a bounded number of hand-offs it fails permanently so the task always reaches a terminal state

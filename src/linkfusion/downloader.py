@@ -45,9 +45,13 @@ from linkfusion.health import HealthMonitor
 
 logger = logging.getLogger(__name__)
 
-# Default segment size: 16MB — small enough for good rebalancing,
-# large enough to avoid excessive HTTP connection overhead
-DEFAULT_SEGMENT_SIZE = 16 * 1024 * 1024
+# Default segment size: 96MB. Work-stealing gives rebalancing even with large
+# segments — an idle link takes the tail off a slow one — so the unit is chosen
+# for the other side of the balance: one Range request and one set of retry
+# bookkeeping per segment. At 16 MB a 100 GB file is 6400 requests; at 96 MB it
+# is 1066. The cost of a bigger unit is what an interrupted segment loses, and
+# that is now bounded by a pause rather than by a restart.
+DEFAULT_SEGMENT_SIZE = 96 * 1024 * 1024
 
 # Live work-stealing tunables
 MIN_STEAL_REMAINING = 4 * 1024 * 1024     # don't steal unless victim has >=4MB left
@@ -479,7 +483,7 @@ class ParallelDownloader:
         """
         Split file into many small fixed-size segments for dynamic work-stealing.
 
-        Each segment is segment_size bytes (default 16MB). A fast link finishes
+        Each segment is segment_size bytes (default 96MB). A fast link finishes
         segments quickly and pulls more from the queue — self-balancing with no
         upfront ratio estimation needed.
         """
@@ -887,7 +891,7 @@ class ParallelDownloader:
     def _credit_bytes(self, task: DownloadTask, link_name: str, nbytes: int):
         """Report bytes as they arrive, not when a segment finishes.
 
-        A 16 MB segment on a slow link is tens of seconds, and a link that has
+        A whole segment on a slow link is minutes, and a link that has
         been dead for a minute kept showing the speed it had when it died. The
         worker flushes every LINK_BYTE_CREDIT bytes, so what a viewer reads is
         current, and the timestamp tells it how current.
