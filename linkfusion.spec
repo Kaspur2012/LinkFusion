@@ -7,21 +7,27 @@ Run:   dist\LinkFusion\LinkFusion.exe (as Administrator)
 """
 
 from PyInstaller.utils.hooks import collect_all
+import os
 
-# Collect linkfusion local package
+# linkfusion lives in src/ and is not an installed distribution, so it has to
+# be on the analysis path. Without this PyInstaller cannot resolve
+# `from linkfusion... import ...`, follows nothing past main.py, and quietly
+# builds an exe that contains no PyQt6 at all: the GUI reports 'GUI not
+# available' into a console that a windowed build does not have, so
+# double-clicking the app appears to do nothing. Collecting the package as
+# loose .py files (the previous workaround) made it importable at runtime but
+# still left Qt itself out of the bundle.
+src_dir = os.path.join(SPECPATH, 'src')
+
+# Collect linkfusion data/binaries (empty when it is not installed; the
+# modules themselves come from pathex below)
 linkfusion_datas, linkfusion_binaries, linkfusion_hiddenimports = collect_all('linkfusion')
-
-# Add source data (local package not in site-packages)
-src_datas = [
-    ('src/linkfusion', 'linkfusion'),
-    ('src/linkfusion/gui', 'linkfusion/gui'),
-]
 
 a = Analysis(
     ['main.py'],
-    pathex=['D:\\pi_project\\LinkFusion'],
+    pathex=[SPECPATH, src_dir],
     binaries=linkfusion_binaries,
-    datas=linkfusion_datas + src_datas,
+    datas=linkfusion_datas,
     hiddenimports=linkfusion_hiddenimports + [
         'linkfusion',
         'linkfusion.gui',

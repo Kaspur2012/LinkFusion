@@ -15,8 +15,45 @@ from linkfusion.balancer import LoadBalancer, SOCKS5Proxy
 from linkfusion.nic import NICDiscovery
 
 
+def _glyph(ch: str, fallback: str) -> str:
+    """Return ch if this console can encode it, else an ASCII stand-in.
+
+    A Windows console inherits the system code page and a redirected stdout
+    inherits the locale encoding, so neither is guaranteed to encode a block
+    character. The UnicodeEncodeError used to be raised from inside the
+    progress callback, which meant a download on a cp1252 console died while
+    printing its own progress bar.
+    """
+    encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+    try:
+        ch.encode(encoding)
+        return ch
+    except (UnicodeEncodeError, LookupError, ValueError):
+        return fallback
+
+
+# Resolved once: sys.stdout's encoding does not change while we run.
+BAR_FULL = _glyph("█", "#")     # filled part of the progress bar
+BAR_EMPTY = _glyph("░", ".")    # remaining part
+CHECK = _glyph("✓", "*")        # completed marker
+CROSS = _glyph("✗", "!")        # failed marker
+
+
 def setup_logging(verbose: bool = False):
     level = logging.DEBUG if verbose else logging.INFO
+    # Log messages are free to contain anything, and a console that cannot
+    # encode one makes logging print a 'Logging error' traceback per record.
+    # Substituting the character keeps the log readable. A URL or filename is
+    # printed too, so stdout needs the same treatment: dying while reporting
+    # a download is worse than showing a question mark. (In the windowed
+    # build there is no console at all, hence the guards.)
+    for stream, errors in ((sys.stderr, "backslashreplace"),
+                           (sys.stdout, "replace")):
+        try:
+            if stream is not None:
+                stream.reconfigure(errors=errors)
+        except (AttributeError, OSError, ValueError):
+            pass
     logging.basicConfig(
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -94,7 +131,7 @@ def cmd_download(args):
             
             bar_len = 40
             filled = int(bar_len * t.progress)
-            bar = "█" * filled + "░" * (bar_len - filled)
+            bar = BAR_FULL * filled + BAR_EMPTY * (bar_len - filled)
             
             downloaded = t.total_downloaded / (1024 * 1024)
             total = t.total_size / (1024 * 1024)
@@ -115,7 +152,7 @@ def cmd_download(args):
         print(f"  Chunks: {len(t.chunks)}")
         
         for chunk in t.chunks:
-            status = "✓" if chunk.is_complete else "✗"
+            status = CHECK if chunk.is_complete else CROSS
             size = chunk.downloaded_bytes / (1024 * 1024)
             print(f"    {status} {chunk.link_name}: {size:.2f} MB")
     
