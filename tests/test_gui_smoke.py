@@ -133,11 +133,13 @@ def stub_dialogs(test, answer=None):
 class FakeMonitor:
     """Stands in for HealthMonitor: no threads, no ICMP."""
 
-    def __init__(self):
+    def __init__(self, links=None):
         self.check_interval = 5
         self.throughput_interval = 30
         self.disabled_calls = []
         self._callback = None
+        self.callbacks = []
+        self.links = dict(links or {})
         self.started = False
         self.stopped = False
 
@@ -149,15 +151,25 @@ class FakeMonitor:
 
     def on_update(self, callback):
         self._callback = callback
+        self.callbacks.append(callback)
+
+    def tick(self):
+        """One monitoring cycle, delivered the way the real loop delivers it."""
+        snapshot = self.get_links()
+        for callback in list(self.callbacks):
+            callback(snapshot)
 
     def get_links(self):
-        return {}
+        return dict(self.links)
 
     def discover_and_init(self):
         pass
 
     def set_link_disabled(self, name, disabled):
         self.disabled_calls.append((name, disabled))
+        link = self.links.get(name)
+        if link is not None:
+            link.user_disabled = disabled
 
 
 class FakeDownloader:
@@ -637,6 +649,185 @@ class QueueWorkerTest(unittest.TestCase):
                          "queue still 'running' after its worker crashed")
         self.assertEqual(item.status, QueueItem.FAILED)
         self.assertIn("server vanished", item.error)
+
+
+class ConnectionChoiceTest(unittest.TestCase):
+    """Which connections a download may bind to, chosen where Start is pressed.
+
+    The reason the setting exists: the PC has more than one connection and the
+    one the browser is streaming a film over has to be left alone.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="lf-conn-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.monitor = FakeMonitor({
+            "Ethernet 2": make_link("Ethernet 2", "192.168.117.2"),
+            "Wi-Fi 2": make_link("Wi-Fi 2", "172.20.20.20"),
+        })
+        self.panel = DownloadPanel(FakeDownloader(), store=scratch_store(self),
+                                   health_monitor=self.monitor)
+        self.shown = []
+        self.panel._show_status = (
+            lambda message, msecs=8000: self.shown.append(message))
+
+    def _box(self, name):
+        return self.panel._link_boxes[name]
+
+    def test_every_connection_offers_itself_ticked(self):
+        self.assertEqual(["Ethernet 2", "Wi-Fi 2"], sorted(self.panel._link_boxes))
+        self.assertTrue(all(box.isChecked()
+                            for box in self.panel._link_boxes.values()))
+        self.assertEqual("Used for downloads: Ethernet 2, Wi-Fi 2",
+                         self.panel.links_summary.text())
+
+    def test_unticking_hands_the_connection_back(self):
+        self._box("Wi-Fi 2").setChecked(False)
+        self.assertEqual([("Wi-Fi 2", True)], self.monitor.disabled_calls)
+        self.assertTrue(self.monitor.links["Wi-Fi 2"].user_disabled)
+        self.assertEqual("Used for downloads: Ethernet 2  ·  left free: Wi-Fi 2",
+                         self.panel.links_summary.text())
+
+    def test_the_tick_follows_a_change_made_on_the_other_tab(self):
+        # The Interfaces tab released it. This tab has to agree with the monitor
+        # without writing the state back as though someone had just clicked here.
+        self.monitor.links["Wi-Fi 2"].user_disabled = True
+        self.monitor.tick()
+        self.assertFalse(self._box("Wi-Fi 2").isChecked())
+        self.assertEqual([], self.monitor.disabled_calls)
+
+    def test_an_adapter_that_disappears_loses_its_tick(self):
+        del self.monitor.links["Wi-Fi 2"]
+        self.monitor.tick()
+        self.assertEqual(["Ethernet 2"], sorted(self.panel._link_boxes))
+
+    def test_an_adapter_that_arrives_later_is_ticked(self):
+        self.monitor.links["USB LAN"] = make_link("USB LAN", "10.10.0.5")
+        self.monitor.tick()
+        self.assertTrue(self._box("USB LAN").isChecked())
+
+    def test_a_connection_can_be_released_while_a_download_runs(self):
+        self.panel._set_controls(True)
+        self.assertIn("Download is using: Ethernet 2, Wi-Fi 2",
+                      self.panel.links_summary.text())
+        self._box("Wi-Fi 2").setChecked(False)
+        self.assertFalse(self._box("Wi-Fi 2").isChecked())
+        self.assertEqual([("Wi-Fi 2", True)], self.monitor.disabled_calls)
+
+    def test_the_last_connection_stays_while_a_download_runs(self):
+        del self.monitor.links["Wi-Fi 2"]
+        self.monitor.tick()
+        self.panel._set_controls(True)
+        box = self._box("Ethernet 2")
+        box.setChecked(False)
+        self.assertTrue(box.isChecked(), "the tick should have gone back on")
+        self.assertEqual([], self.monitor.disabled_calls)
+        self.assertIn("only connection in use", " ".join(self.shown))
+
+    def test_a_dead_connection_does_not_count_as_one_still_available(self):
+        # Two connections ticked, one of them not answering: releasing the
+        # working one would leave the download with nothing to bind to.
+        self.monitor.links["Wi-Fi 2"].state = LinkState.DOWN
+        self.panel._set_controls(True)
+        box = self._box("Ethernet 2")
+        box.setChecked(False)
+        self.assertTrue(box.isChecked())
+        self.assertIn("not answering", " ".join(self.shown))
+
+    def test_the_last_connection_can_still_be_released_while_idle(self):
+        self._box("Wi-Fi 2").setChecked(False)
+        self._box("Ethernet 2").setChecked(False)
+        self.assertEqual(2, len(self.monitor.disabled_calls))
+        self.assertEqual("No connections are ticked — a download cannot start",
+                         self.panel.links_summary.text())
+
+    def test_start_refuses_when_nothing_is_ticked(self):
+        for link in self.monitor.links.values():
+            link.user_disabled = True
+        self.panel.url_input.setText("http://127.0.0.1:1/big.bin")
+        self.panel.output_path.setText(os.path.join(self.tmp, "big.bin"))
+        self.panel._start_queue()
+        self.assertFalse(self.panel.queue_running)
+        self.assertIn("Every connection is unticked", " ".join(self.shown))
+
+    def test_start_goes_ahead_while_a_connection_is_ticked(self):
+        stub_dialogs(self)
+        self._box("Wi-Fi 2").setChecked(False)
+        self.panel.url_input.setText("http://127.0.0.1:1/big.bin")
+        self.panel.output_path.setText(os.path.join(self.tmp, "big.bin"))
+        self.panel._start_queue()
+        downloader = self.panel.downloader
+        deadline = time.time() + 5
+        while not downloader.started and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(1, len(downloader.started))
+        self.panel._set_controls(False)
+
+
+class SharedConnectionChoiceTest(unittest.TestCase):
+    """Two tabs, one setting: what either of them changes, both of them show."""
+
+    def setUp(self):
+        self._orig = (mw.HealthMonitor, mw.ParallelDownloader,
+                      mw.LoadBalancer, mw.SOCKS5Proxy)
+        self.monitor = FakeMonitor({
+            "Ethernet 2": make_link("Ethernet 2", "192.168.117.2"),
+            "Wi-Fi 2": make_link("Wi-Fi 2", "172.20.20.20"),
+        })
+        mw.HealthMonitor = lambda *a, **k: self.monitor
+        mw.ParallelDownloader = lambda *a, **k: FakeDownloader()
+        mw.LoadBalancer = lambda *a, **k: types.SimpleNamespace(
+            start=lambda: None, stop=lambda: None)
+        mw.SOCKS5Proxy = lambda *a, **k: FakeProxy()
+        stub_dialogs(self)
+        self.window = mw.MainWindow(store=scratch_store(self))
+
+    def tearDown(self):
+        # What MainWindow.closeEvent does, minus the event object.
+        self.window.download_panel._shutdown()
+        self.window.health_monitor.stop()
+        mw.HealthMonitor, mw.ParallelDownloader, mw.LoadBalancer, \
+            mw.SOCKS5Proxy = self._orig
+
+    def _interfaces_box(self, name):
+        widget = self.window.monitor_widget
+        for row in range(widget.table.rowCount()):
+            item = widget.table.item(row, 0)
+            if item is not None and item.text() == name:
+                return widget.table.cellWidget(row, 7)
+        return None
+
+    def _both_tabs_show(self):
+        """What a monitoring cycle would have done to both tabs."""
+        self.monitor.tick()
+        self.window.monitor_widget._update_table(self.monitor.get_links())
+
+    def test_the_interfaces_tab_lists_the_connections_ticked(self):
+        self._both_tabs_show()
+        self.assertTrue(self._interfaces_box("Wi-Fi 2").isChecked())
+
+    def test_unticking_here_shows_over_there(self):
+        self._both_tabs_show()
+        self._interfaces_box("Wi-Fi 2").setChecked(False)
+        self.assertTrue(self.monitor.links["Wi-Fi 2"].user_disabled)
+        self.monitor.tick()
+        self.assertFalse(
+            self.window.download_panel._link_boxes["Wi-Fi 2"].isChecked())
+
+    def test_unticking_there_shows_back_here(self):
+        self._both_tabs_show()
+        self.window.download_panel._link_boxes["Wi-Fi 2"].setChecked(False)
+        self.window.monitor_widget._update_table(self.monitor.get_links())
+        self.assertFalse(self._interfaces_box("Wi-Fi 2").isChecked())
+
+    def test_the_interfaces_tab_refuses_the_last_connection_too(self):
+        del self.monitor.links["Wi-Fi 2"]
+        self._both_tabs_show()
+        self.window.download_panel._set_controls(True)   # a download is running
+        box = self._interfaces_box("Ethernet 2")
+        box.setChecked(False)
+        self.assertTrue(box.isChecked())
+        self.assertEqual([], self.monitor.disabled_calls)
 
 
 class MainWindowTest(unittest.TestCase):

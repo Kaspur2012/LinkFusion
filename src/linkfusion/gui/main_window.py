@@ -255,14 +255,35 @@ class ThroughputGraph(QWidget):
             painter.drawText(int(last_x + 5), int(last_y), f"{last_value:.2f}")
 
 
+def connection_removal_block(links: Dict[str, LinkStatus], name: str) -> str:
+    """Why ``name`` has to keep carrying downloads, or "" when it can be let go.
+
+    Called just before a release, while the link is still included. A download
+    that starts with nothing to bind to fails outright, and a link that is
+    ticked but not answering is no better than an unticked one — so what may
+    not be given up is the last connection actually carrying traffic.
+    """
+    remaining = [link for link in links.values()
+                 if not link.user_disabled and link.name != name]
+    if not remaining:
+        return f"{name} is the only connection in use"
+    if not any(link.is_usable for link in remaining):
+        return "the only other ticked connection is not answering right now"
+    return ""
+
+
 class InterfaceMonitorWidget(QWidget):
     """Widget that displays live interface monitoring."""
     
     _links_updated = pyqtSignal(dict)  # Fix #9: cross-thread signal
     
-    def __init__(self, health_monitor: HealthMonitor, parent=None):
+    def __init__(self, health_monitor: HealthMonitor, is_downloading=None, parent=None):
         super().__init__(parent)
         self.health_monitor = health_monitor
+        # Asked before a connection is released. Unticking the last connection a
+        # running download depends on fails that download, and this tab is not
+        # where that consequence would be noticed.
+        self._is_downloading = is_downloading or (lambda: False)
         self._setup_ui()
         self._connect_signals()
     
@@ -307,11 +328,33 @@ class InterfaceMonitorWidget(QWidget):
     def _on_include_toggle(self, link_name: str, state: int):
         """Toggle user_disabled flag on a link."""
         disabled = (state == 0)  # Qt.Unchecked = disabled
+        if disabled and self._is_downloading():
+            block = connection_removal_block(
+                self.health_monitor.get_links(), link_name)
+            if block:
+                self.status_label.setText(
+                    f"Cannot release {link_name} while a download is running "
+                    f"— {block}")
+                self._retick(link_name, True)
+                return
         self.health_monitor.set_link_disabled(link_name, disabled)
         # Update the status label
         links = self.health_monitor.get_links()
         usable = sum(1 for l in links.values() if l.is_usable)
         self.status_label.setText(f"{usable}/{len(links)} interfaces usable for bonding")
+
+    def _retick(self, link_name: str, checked: bool):
+        """Put a row's checkbox back where the monitor says it belongs."""
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is None or item.text() != link_name:
+                continue
+            box = self.table.cellWidget(row, 7)
+            if isinstance(box, QCheckBox):
+                box.blockSignals(True)
+                box.setChecked(checked)
+                box.blockSignals(False)
+            return
     
     @safe_slot
     def _update_table(self, links: Dict[str, LinkStatus]):
@@ -385,7 +428,8 @@ class InterfaceMonitorWidget(QWidget):
                 or checkbox.property("link_name") != link.name):
             checkbox = QCheckBox()
             checkbox.setProperty("link_name", link.name)
-            checkbox.setToolTip(f"Use {link.name} for bonded downloads")
+            checkbox.setToolTip(f"Let downloads use {link.name}. "
+                                f"Untick to keep it free for other apps.")
             checkbox.stateChanged.connect(
                 lambda state, ln=link.name: self._on_include_toggle(ln, state)
             )
@@ -513,13 +557,20 @@ class DownloadPanel(QWidget):
     _item_progress = pyqtSignal(object)
     _item_started = pyqtSignal()
     _queue_finished = pyqtSignal(str)
+    # Health monitor thread -> GUI thread
+    _links_snapshot = pyqtSignal(object)
     
-    def __init__(self, downloader: ParallelDownloader, store=None, parent=None):
+    def __init__(self, downloader: ParallelDownloader, store=None,
+                 health_monitor=None, parent=None):
         super().__init__(parent)
         self.downloader = downloader
         # Where the queue and the settings are remembered. Injectable so a test
         # does not write into the user's real download list.
         self._store = store or session.Store()
+        # Which connections a download may bind to. Same source of truth as the
+        # Interfaces tab, so the two tabs cannot drift apart.
+        self._health_monitor = health_monitor
+        self._link_boxes: Dict[str, QCheckBox] = {}
         self.current_task: Optional[DownloadTask] = None
         self.throughput_graph = ThroughputGraph()
         self.throughput_graph.label = "Combined Throughput (MB/s)"
@@ -644,6 +695,23 @@ class DownloadPanel(QWidget):
         controls_layout.addStretch()
         layout.addLayout(controls_layout)
         
+        # Which connections a download may bind to. The Interfaces tab carries
+        # the same switches; this copy sits where Start is pressed, which is the
+        # moment the choice actually matters.
+        self.links_group = QGroupBox("Connections")
+        self.links_group.setToolTip(
+            "Tick the connections a download may use. Untick one to keep it "
+            "free for video, calls and everything else on this PC.")
+        links_vbox = QVBoxLayout()
+        self.links_row = QHBoxLayout()
+        self.links_row.addStretch()
+        links_vbox.addLayout(self.links_row)
+        self.links_summary = QLabel("")
+        self.links_summary.setStyleSheet("color: gray;")
+        links_vbox.addWidget(self.links_summary)
+        self.links_group.setLayout(links_vbox)
+        layout.addWidget(self.links_group)
+        
         # Throughput graph
         graph_group = QGroupBox("Live Throughput")
         graph_layout = QVBoxLayout()
@@ -725,6 +793,24 @@ class DownloadPanel(QWidget):
         self._item_progress.connect(self._on_item_progress)
         self._item_started.connect(self._on_item_started)
         self._queue_finished.connect(self._on_queue_finished)
+        
+        # The Interfaces tab has the same switches. The health monitor holds the
+        # only copy of that state, so this panel draws from it rather than
+        # keeping a list of its own that could disagree.
+        if self._health_monitor is not None:
+            self._links_snapshot.connect(self._refresh_connections)
+            try:
+                self._health_monitor.on_update(
+                    lambda links: self._links_snapshot.emit(dict(links)))
+            except Exception:
+                logger.exception("Could not subscribe to interface updates")
+        try:
+            initial = (self._health_monitor.get_links()
+                       if self._health_monitor else {})
+        except Exception:
+            logger.exception("Could not read the interface list")
+            initial = {}
+        self._refresh_connections(initial)
     
     def _derive_filename_from_url(self, url: str) -> str:
         """Derive a filename from a URL (same logic as cli.py's cmd_download)."""
@@ -815,6 +901,9 @@ class DownloadPanel(QWidget):
         self.start_btn.setEnabled(not active)
         self.pause_btn.setEnabled(active)
         self.cancel_btn.setEnabled(active)
+        # The line under the ticks changes wording once a download owns the
+        # connections, and the guard on unticking switches on with it.
+        self._refresh_connections_view()
     
     def _snapshot_items(self) -> List[QueueItem]:
         """A stable copy of the queue, safe to use while the worker runs."""
@@ -829,10 +918,140 @@ class DownloadPanel(QWidget):
         if bar is not None:
             bar.showMessage(message, msecs)
 
+    # ------------------------------------------------------------- connections
+
+    @property
+    def queue_running(self) -> bool:
+        """True while the queue worker owns the downloads, paused included."""
+        return self._queue_running
+
+    def _refresh_connections_view(self):
+        """Redraw the ticks and the line under them from the monitor, now."""
+        if self._health_monitor is None:
+            return
+        try:
+            self._refresh_connections(self._health_monitor.get_links())
+        except Exception:
+            logger.exception("Could not read the interface list")
+
+    def _refresh_connections(self, links: Dict[str, LinkStatus]):
+        """Draw the connection ticks from what the monitor reports.
+
+        Widgets come and go only when the adapters do; the ticks follow every
+        monitor cycle with signals blocked, so a refresh can never be mistaken
+        for a click and write the state back over the other tab's change.
+        """
+        if self._health_monitor is None:
+            self.links_group.setVisible(False)
+            return
+
+        for name in [n for n in self._link_boxes if n not in links]:
+            box = self._link_boxes.pop(name)
+            self.links_row.removeWidget(box)
+            box.deleteLater()
+
+        for name in sorted(links):
+            link = links[name]
+            box = self._link_boxes.get(name)
+            if box is None:
+                box = QCheckBox(name)
+                box.stateChanged.connect(
+                    lambda state, ln=name: self._on_connection_toggle(ln, state))
+                self._link_boxes[name] = box
+                self.links_row.insertWidget(self.links_row.count() - 1, box)
+            where = f" ({link.ip_address})" if link.ip_address else ""
+            box.setToolTip(f"Let downloads use {name}{where}. "
+                           f"Untick to keep it free for other apps.")
+            box.blockSignals(True)
+            box.setChecked(not link.user_disabled)
+            box.blockSignals(False)
+
+        self._update_links_summary(links)
+
+    def _update_links_summary(self, links: Dict[str, LinkStatus]):
+        """One line saying what the download may use, in the plain words a
+        person watching a buffering video would want."""
+        if not links:
+            self.links_summary.setText("No network interfaces found")
+            return
+
+        taken = [l for l in links.values() if not l.user_disabled]
+        free = [l for l in links.values() if l.user_disabled]
+        if not taken:
+            self.links_summary.setText(
+                "No connections are ticked — a download cannot start")
+            return
+
+        def label(link):
+            # A ticked link that is not answering cannot carry anything. Saying
+            # so beats promising bandwidth that is not there.
+            return link.name if link.state == LinkState.UP else f"{link.name} (down)"
+
+        head = "Download is using: " if self._queue_running else "Used for downloads: "
+        line = head + ", ".join(label(l) for l in sorted(taken, key=lambda l: l.name))
+        if free:
+            line += "  ·  left free: " + ", ".join(sorted(l.name for l in free))
+        self.links_summary.setText(line)
+
+    @safe_slot
+    def _on_connection_toggle(self, link_name: str, state: int):
+        """Hand one connection to the downloads, or back to the rest of the PC."""
+        monitor = self._health_monitor
+        if monitor is None:
+            return
+
+        include = bool(state)
+        try:
+            links = monitor.get_links()
+        except Exception:
+            logger.exception("Could not read the interface list")
+            links = {}
+
+        if not include and self._queue_running:
+            block = connection_removal_block(links, link_name)
+            if block:
+                self._show_status(f"Cannot release {link_name} while a download "
+                                  f"is running — {block}", msecs=10000)
+                self._refresh_connections(links)   # puts the tick back
+                return
+
+        monitor.set_link_disabled(link_name, not include)
+        try:
+            links = monitor.get_links()
+        except Exception:
+            logger.exception("Could not read the interface list")
+        # Say it now rather than whenever the monitor next reports: the click
+        # and the confirmation should not be a couple of seconds apart.
+        self._update_links_summary(links)
+
+    def _no_connection_checked(self) -> bool:
+        """True when every interface found has been unticked by hand.
+
+        Only the hand-written part counts here: with nothing ticked the engine
+        fails a task the moment it starts, which reads like a broken program.
+        """
+        monitor = self._health_monitor
+        if monitor is None:
+            return False
+        try:
+            links = list(monitor.get_links().values())
+        except Exception:
+            logger.exception("Could not read the interface list")
+            return False
+        return bool(links) and all(link.user_disabled for link in links)
+
     @safe_slot
     def _start_queue(self):
         """Start processing the queue (one file at a time, in order)."""
         if self._queue_running:
+            return
+        
+        if self._no_connection_checked():
+            # The engine would fail the task with "no usable network
+            # interfaces", which reads like a broken program rather than a
+            # setting that was left switched off.
+            self._show_status("Every connection is unticked under Connections — "
+                              "tick at least one to start", msecs=10000)
             return
         
         # Convenience: nothing queued but a full input -> add it first
@@ -1543,11 +1762,14 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         
         # Tab 1: Interface Monitor
-        self.monitor_widget = InterfaceMonitorWidget(self.health_monitor)
+        self.monitor_widget = InterfaceMonitorWidget(
+            self.health_monitor,
+            is_downloading=lambda: self.download_panel.queue_running)
         self.tabs.addTab(self.monitor_widget, "📡 Interfaces")
         
         # Tab 2: Download Accelerator
-        self.download_panel = DownloadPanel(self.downloader, store=self._store)
+        self.download_panel = DownloadPanel(self.downloader, store=self._store,
+                                            health_monitor=self.health_monitor)
         self.tabs.addTab(self.download_panel, "⬇ Download Accelerator")
         
         # Tab 3: Settings
