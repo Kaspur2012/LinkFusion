@@ -205,6 +205,8 @@ class ParallelDownloader:
         task._last_usable_ts = time.time()
         task._finalized = False
         task._part_path = task.save_path + PART_SUFFIX
+        task._file = None
+        task._file_lock = threading.Lock()
 
         try:
             return self._run_inner(task)
@@ -273,8 +275,10 @@ class ParallelDownloader:
         logger.info(f"File size: {task.total_size} bytes")
         logger.info(f"Segments: {len(segments)}, Links: {len(links)}")
 
-        # Step 6: Pre-allocate the .part output file
+        # Step 6: Pre-allocate the .part output file and open it once for the
+        # whole download (see _write_at for why it is not opened per segment).
         self._preallocate_file(task.write_path, task.total_size)
+        self._open_part_file(task)
 
         # Step 7: Start one worker thread per LINK (not per segment)
         for link in links:
@@ -328,6 +332,7 @@ class ParallelDownloader:
 
         # Auto-delete incomplete file (the .part sidecar, and the destination
         # only if we had already renamed onto it)
+        self._close_file(task)
         if delete_file:
             for path in (task.write_path, task.save_path if getattr(task, '_finalized', False) else None):
                 if not path or not os.path.exists(path):
@@ -473,6 +478,63 @@ class ParallelDownloader:
         with open(path, 'wb') as f:
             f.truncate(size)
 
+    def _open_part_file(self, task: DownloadTask):
+        """Open the shared write handle a download writes through.
+
+        run() does this as part of setting the task up; anything assembling a
+        task by hand (the in-memory harnesses in the tests) has to do the same,
+        or there is nothing for _write_at to write through.
+        """
+        if not hasattr(task, "_file_lock"):
+            task._file_lock = threading.Lock()
+        if getattr(task, "_file", None) is None:
+            task._file = open(task.write_path, "r+b")
+        return task._file
+
+    def _write_at(self, task: DownloadTask, offset: int, data: bytes):
+        """Write one chunk of a segment at an absolute offset.
+
+        Every link writes into the same .part file. They used to each open
+        their own handle per segment, which is not merely wasteful: on Windows
+        a close() on a path another thread still has open can block
+        indefinitely. Reproduced with two links on a 1 MiB file — the download
+        froze at the second pair of segments with both workers parked inside
+        f.close(), with no network or disk activity of any kind left. One
+        long-lived handle per download removes the churn entirely.
+
+        The seek and the write belong together now that the handle is shared,
+        so they happen under one lock. They cover 64 KiB at a time, and a write
+        measured 0.000s, so this serialises nothing measurable.
+        """
+        with task._file_lock:
+            handle = task._file
+            if handle is None:
+                # Only reachable after the download ended and _close_file
+                # already ran; re-opening would leave a handle over a file the
+                # caller is about to delete or rename.
+                raise TransientDownloadError("Output file is closed")
+            handle.seek(offset)
+            handle.write(data)
+
+    def _close_file(self, task: DownloadTask):
+        """Release the shared handle. Idempotent, and required before anything
+        renames or deletes the file: Windows will not move an open one."""
+        lock = getattr(task, "_file_lock", None)
+        if lock is None:
+            return
+        with lock:
+            handle, task._file = task._file, None
+        if handle is None:
+            return
+        try:
+            handle.flush()
+        except Exception as e:
+            logger.warning(f"Could not flush output file: {e}")
+        try:
+            handle.close()
+        except Exception as e:
+            logger.warning(f"Could not close output file: {e}")
+
     # ---------------------------------------------------------------- workers
 
     def _link_worker(self, task: DownloadTask, link: LinkStatus):
@@ -559,7 +621,7 @@ class ParallelDownloader:
                        f"via {link.name} ({nic_ip}) [attempt {attempt}]")
 
             session = None
-            f = None
+            resp = None
             try:
                 session = _make_session(nic_ip)
 
@@ -583,9 +645,6 @@ class ParallelDownloader:
                         f"Expected 206 Partial Content, got {resp.status_code}"
                     )
 
-                # Open file handle and seek to segment offset
-                f = open(task.write_path, 'r+b')
-                f.seek(segment.start_byte)
                 downloaded = 0
 
                 stolen_break = False
@@ -593,7 +652,7 @@ class ParallelDownloader:
                 for body_chunk in resp.iter_content(chunk_size=65536):
                     if task._cancel_event.is_set():
                         break
-                    f.write(body_chunk)
+                    self._write_at(task, segment.start_byte + downloaded, body_chunk)
                     downloaded += len(body_chunk)
                     segment.downloaded_bytes = downloaded
                     task._last_byte_ts = time.time()
@@ -611,8 +670,13 @@ class ParallelDownloader:
                         paused_break = True
                         break
 
-                f.close()
-                f = None
+                # Release the streamed response (its connection goes back to
+                # the pool) whatever ended the loop: last byte, steal or pause.
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                resp = None
 
                 # Remove session from active list
                 self._drop_session(task, session)
@@ -655,9 +719,11 @@ class ParallelDownloader:
                 )
 
             except Exception as e:
-                if f:
+                if resp is not None:
+                    # A streamed response left half-read holds its connection;
+                    # on a steal or cancel path that is a socket nobody wants.
                     try:
-                        f.close()
+                        resp.close()
                     except Exception:
                         pass
                 if session:
@@ -870,6 +936,9 @@ class ParallelDownloader:
         part = getattr(task, '_part_path', None)
         if not part or part == task.save_path or not os.path.exists(part):
             return
+        # Windows will not rename a file this process still has open, and the
+        # download's bytes go through one shared handle.
+        self._close_file(task)
         os.replace(part, task.save_path)
         task._finalized = True
         logger.info(f"Saved: {task.save_path}")
@@ -883,6 +952,7 @@ class ParallelDownloader:
         # Terminal means the workers have nothing left to do — including any
         # that are parked waiting for a link to come back.
         task._cancel_event.set()
+        self._close_file(task)
         logger.error(f"Download failed: {message}")
         self._fire(self._on_error, task, message)
 
@@ -960,6 +1030,9 @@ class ParallelDownloader:
 
                 # All segments complete
                 if complete_count == total_chunks:
+                    # Flush and release the shared handle: Windows will not
+                    # rename a file it still has open.
+                    self._close_file(task)
                     # Final size verification
                     actual_size = os.path.getsize(task.write_path)
                     if actual_size != task.total_size:
@@ -995,6 +1068,7 @@ class ParallelDownloader:
                 if cancelled_count + failed_count == total_chunks:
                     task.status = "cancelled"
                     task.end_time = time.time()
+                    self._close_file(task)
                     self._fire(self._on_cancelled, task)
                     return
 

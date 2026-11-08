@@ -186,6 +186,15 @@ class DownloaderTestCase(unittest.TestCase):
                 pass
             for t in list(getattr(task, "_threads", [])):
                 t.join(timeout=2)
+            # Let go of the shared write handle: while it is open the temp file
+            # is locked and the next test cannot truncate it.
+            handle = getattr(task, "_file", None)
+            task._file = None
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
         RangeSession.release.set()
         RangeSession.reset()
         dl_module._make_session = self._saved_session
@@ -240,6 +249,9 @@ class DownloaderTestCase(unittest.TestCase):
         for segment in task.chunks:
             task._segment_queue.put(segment)
         dl._preallocate_file(task.write_path, total)
+        # run() opens one shared write handle for the download; assembling a
+        # task by hand has to mirror that too.
+        dl._open_part_file(task)
         self.tasks.append(task)
         return task
 

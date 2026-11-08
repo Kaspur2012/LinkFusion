@@ -74,6 +74,11 @@ class LogCapture(logging.Handler):
             self.records.append(record.getMessage())
 
 
+# Tasks built by make_task hold a live write handle, and Windows will not let
+# the temp directory go while one is open, so tearDown lets them all go.
+LIVE_TASKS = []
+
+
 def make_task(downloader: ParallelDownloader, save_path: str, total_size: int):
     """Build an in-memory DownloadTask the same way run() does (minus network)."""
     task = downloader.create_task("http://fake/file.bin", save_path)
@@ -98,6 +103,10 @@ def make_task(downloader: ParallelDownloader, save_path: str, total_size: int):
             "last_speed_bytes": 0,
         }
     downloader._preallocate_file(save_path, total_size)
+    # run() opens one shared write handle for the download; assembling a task
+    # by hand has to mirror that too.
+    downloader._open_part_file(task)
+    LIVE_TASKS.append(task)
     return task
 
 
@@ -130,6 +139,16 @@ class TestWorkStealing(unittest.TestCase):
     def tearDown(self):
         if self.log_capture is not None:
             logging.getLogger("linkfusion.downloader").removeHandler(self.log_capture)
+        while LIVE_TASKS:
+            task = LIVE_TASKS.pop()
+            task._cancel_event.set()
+            handle = getattr(task, "_file", None)
+            task._file = None
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
         self.tmpdir.cleanup()
 
     def _make_downloader(self, log_capture: LogCapture):

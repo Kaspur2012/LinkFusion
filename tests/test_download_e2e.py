@@ -6,22 +6,34 @@ exercises the path a user actually runs: a real HEAD request, real Range
 requests through a source-bound requests.Session, bytes landing at the right
 offsets of the .part sidecar, and the rename onto the final name. It also
 covers a server that hangs up mid-segment, which is what a reconnect looks
-like from inside a download.
+like from inside a download. The last class drives the download from the GUI's
+own Add to queue / Start buttons, so the panel and the engine are checked
+together rather than each against a stand-in for the other.
 
 Run:  python tests\\test_download_e2e.py
 """
 
+import builtins
 import os
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from linkfusion.downloader import ParallelDownloader  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QPushButton  # noqa: E402
+
+import linkfusion.gui.main_window as mw  # noqa: E402
+import linkfusion.downloader as dl_module  # noqa: E402
+from linkfusion.downloader import PART_SUFFIX, ParallelDownloader  # noqa: E402
+from linkfusion.gui.main_window import DownloadPanel, QueueItem  # noqa: E402
 from linkfusion.models import LinkState, LinkStatus  # noqa: E402
 
 SIZE = 1024 * 1024          # 1 MiB body
@@ -219,6 +231,58 @@ class DownloadEndToEndTest(unittest.TestCase):
         self.assertGreaterEqual(_Handler.range_requests, SIZE // SEGMENT)
         self.assertGreater(_Handler.head_requests, 0)
 
+    def test_one_file_handle_for_the_whole_download(self):
+        """Two links must not each open and close the sidecar per segment.
+
+        On Windows a close() on a path another thread still has open can block
+        forever; with one handle per segment a two-link download froze at its
+        second pair of segments with both workers parked inside f.close() and
+        no disk or network activity left. Counting opens pins the fix instead
+        of the symptom, so it fails in milliseconds rather than hanging.
+        """
+        opens = []
+        real_open = builtins.open
+
+        def counting_open(path, mode="r", *args, **kwargs):
+            opens.append((str(path), mode))
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch.object(dl_module, "open", counting_open, create=True):
+            dl, task = self._download(delay=0.05)
+
+        self.assertEqual(task.status, "complete", f"outcome={self.outcome}")
+        sidecar = self.save_path + PART_SUFFIX
+        modes = [mode for path, mode in opens if path == sidecar]
+        self.assertEqual(modes.count("wb"), 1, "sidecar should be created once")
+        self.assertEqual(modes.count("r+b"), 1,
+                         f"expected one write handle for the whole download, "
+                         f"got {len(modes)} opens: {modes}")
+
+    def test_concurrent_writers_do_not_wedge_the_download(self):
+        """The interleaving that used to freeze: two links writing segments of
+        the same file with nothing delaying either of them.
+
+        idle_poll_interval is tighter than the default because that is what
+        makes the two workers land in the file region together, and
+        stall_timeout is short so a regression fails here instead of hanging
+        the suite the way the real deadlock did.
+        """
+        dl = ParallelDownloader(health_monitor=make_monitor(2),
+                                segment_size=SEGMENT,
+                                idle_poll_interval=0.05,
+                                stall_timeout=5.0)
+        task = dl.create_task(self.server.url, self.save_path)
+        dl.run(task)
+
+        deadline = time.time() + 30
+        while time.time() < deadline and task.status == "downloading":
+            time.sleep(0.1)
+
+        self.assertEqual(task.status, "complete",
+                         f"download wedged at {task.total_downloaded}/{SIZE} bytes")
+        with open(self.save_path, "rb") as fh:
+            self.assertEqual(fh.read(), BODY)
+
     def test_part_sidecar_becomes_the_final_name(self):
         """The destination must not exist until the last byte is verified, and
         no sidecar may survive a successful download."""
@@ -272,6 +336,98 @@ class DownloadEndToEndTest(unittest.TestCase):
         self.assertEqual(task.status, "failed", "connection refused should end the task")
         self.assertTrue(errors, "no reason was reported for the failure")
         self.assertFalse(os.path.exists(self.save_path))
+
+
+class GuiQueueTest(unittest.TestCase):
+    """Add to queue and Start, driven through their real signals, against the
+    real engine and a real server.
+
+    A button that reaches a handler but hands it the wrong object is invisible
+    to a test that calls the handler with a hand-made task, and invisible to a
+    test that hands the engine a fake task too. This is the seam between them.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.server = _Server()
+        self.dir = tempfile.mkdtemp(prefix="lf-gui-")
+        self.save_path = os.path.join(self.dir, "out.bin")
+        self.downloader = ParallelDownloader(health_monitor=make_monitor(2),
+                                             segment_size=SEGMENT,
+                                             idle_poll_interval=0.05,
+                                             stall_timeout=30.0)
+        self.panel = DownloadPanel(self.downloader)
+
+    def tearDown(self):
+        self.panel._stop_event.set()
+        self.panel._generation += 1
+        self.server.stop()
+        for name in os.listdir(self.dir):
+            try:
+                os.remove(os.path.join(self.dir, name))
+            except OSError:
+                pass
+        os.rmdir(self.dir)
+
+    def _click(self, label):
+        for b in self.panel.findChildren(QPushButton):
+            if b.text() == label:
+                b.click()
+                self.app.processEvents()
+                return
+        self.fail(f"no button labelled {label!r}")
+
+    def _wait(self, predicate, what, timeout=60.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {what}")
+
+    def _stub_dialogs(self):
+        """A modal dialog pumps a nested event loop the test never drives, so
+        in an offscreen run it is indistinguishable from a hang. Record the
+        titles instead of showing them."""
+        shown = []
+
+        def record(parent, title, text, *args, **kwargs):
+            shown.append(title)
+            return None
+
+        patcher = mock.patch.object(mw, "QMessageBox", types.SimpleNamespace(
+            information=record,
+            warning=record,
+            question=record,
+            critical=record,
+        ))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return shown
+
+    def test_add_and_start_write_the_file(self):
+        shown = self._stub_dialogs()
+        self.panel.url_input.setText(self.server.url)
+        self.panel.output_path.setText(self.save_path)
+
+        self._click("Add to queue")
+        self.assertEqual(len(self.panel._queue_items), 1)
+        self._click("Start")
+
+        self._wait(lambda: not self.panel._queue_running, "the queue to finish")
+        item = self.panel._queue_items[0]
+        self.assertEqual(item.status, QueueItem.FINISHED,
+                         f"{item.status}: {item.error}")
+        with open(self.save_path, "rb") as fh:
+            self.assertEqual(fh.read(), BODY)
+        self.assertEqual([n for n in os.listdir(self.dir) if ".part" in n], [])
+        self.assertEqual(self.panel.progress_bar.value(), 100)
+        # A single-item queue still reports through the completion dialog.
+        self.assertIn("Download Complete", shown)
 
 
 if __name__ == "__main__":
