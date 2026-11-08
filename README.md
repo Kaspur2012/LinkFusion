@@ -168,7 +168,7 @@ There are also two in-process GUI smoke scripts for the download queue (`tests\s
 1. `HEAD` request gets the file size and checks `Accept-Ranges: bytes` support
 2. The file is split into fixed-size segments (default 16 MB) placed in a shared work queue
 3. Each usable link gets one worker thread that pulls segments from the queue — faster links naturally complete more segments; idle workers can steal the tail of an in-progress segment
-4. Each segment is fetched via a `requests` session bound to a specific NIC's source IP and written at its offset in a pre-allocated `.linkfusion.part` file
+4. Each segment is fetched via a `requests` session bound to a specific NIC's source IP and written at its offset in the `.linkfusion.part` file, which grows as segments land — extending it to the full size up front would mean writing that many zeros before the first byte arrives
 5. A failed segment is retried on the same link, then handed off to other links; after a bounded number of hand-offs it fails permanently so the task always reaches a terminal state
 6. On success the `.part` file is renamed to the final name; if the server ignores `Range`, the download falls back to a single connection on the best link
 

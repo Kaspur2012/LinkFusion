@@ -28,6 +28,7 @@ Failure and resilience rules (see docs/README "What happens when a link drops"):
 import http.client
 import os
 import queue
+import shutil
 import socket
 import tempfile
 import threading
@@ -275,9 +276,10 @@ class ParallelDownloader:
         logger.info(f"File size: {task.total_size} bytes")
         logger.info(f"Segments: {len(segments)}, Links: {len(links)}")
 
-        # Step 6: Pre-allocate the .part output file and open it once for the
-        # whole download (see _write_at for why it is not opened per segment).
-        self._preallocate_file(task.write_path, task.total_size)
+        # Step 6: Create the .part output file and open it once for the whole
+        # download (see _create_output_file for why it is not extended up
+        # front, and _write_at for why it is not opened per segment).
+        self._create_output_file(task.write_path, task.total_size)
         self._open_part_file(task)
 
         # Step 7: Start one worker thread per LINK (not per segment)
@@ -472,11 +474,37 @@ class ParallelDownloader:
             start = end + 1
         return segments
 
-    def _preallocate_file(self, path: str, size: int):
-        """Pre-allocate file with correct size for parallel writing."""
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        with open(path, 'wb') as f:
-            f.truncate(size)
+    def _create_output_file(self, path: str, size: int):
+        """Create the sidecar at zero length, and refuse a volume that cannot
+        hold the download.
+
+        This used to truncate the file to the full size up front, on the theory
+        that parallel writers need somewhere to seek. Extending a file on
+        Windows is not a metadata operation: it is a write of that many zeros,
+        done synchronously by SetEndOfFile. Measured here on an NVMe volume, a
+        16 GiB truncate took 35-50s and consumed the whole 16 GiB. The download
+        that showed this up was a 102 GB model file: the queue read
+        'Downloading', the per-link table stayed empty because no worker had
+        been created yet, both links sat idle, and the drive wrote 102 GB of
+        nothing for about four minutes.
+
+        Letting the file grow as segments land pays only for gaps the download
+        actually leaves behind. A 64 KiB write inside the file costs nothing;
+        one 8 GiB past the end cost 3.7s to materialise, and with a FIFO
+        segment queue two links leave a gap of about one segment. The last
+        segment to land sets the file to the server's length, which is what the
+        size check at completion reads.
+        """
+        parent = Path(path).parent
+        parent.mkdir(parents=True, exist_ok=True)
+        if size:
+            free = shutil.disk_usage(parent).free
+            if free < size:
+                raise OSError(
+                    f"Not enough free space on {parent}: this file is "
+                    f"{size / 1e9:.1f} GB and the volume has {free / 1e9:.1f} "
+                    f"GB free")
+        Path(path).touch()
 
     def _open_part_file(self, task: DownloadTask):
         """Open the shared write handle a download writes through.

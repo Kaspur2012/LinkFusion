@@ -15,6 +15,7 @@ Run:  python tests\\test_download_e2e.py
 
 import builtins
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -187,12 +188,7 @@ class DownloadEndToEndTest(unittest.TestCase):
 
     def tearDown(self):
         self.server.stop()
-        for name in os.listdir(self.dir):
-            try:
-                os.remove(os.path.join(self.dir, name))
-            except OSError:
-                pass
-        os.rmdir(self.dir)
+        shutil.rmtree(self.dir, ignore_errors=True)
 
     def _download(self, segment_size=SEGMENT, links=2, delay=0.0):
         _Handler.delay = delay
@@ -253,10 +249,13 @@ class DownloadEndToEndTest(unittest.TestCase):
         self.assertEqual(task.status, "complete", f"outcome={self.outcome}")
         sidecar = self.save_path + PART_SUFFIX
         modes = [mode for path, mode in opens if path == sidecar]
-        self.assertEqual(modes.count("wb"), 1, "sidecar should be created once")
         self.assertEqual(modes.count("r+b"), 1,
                          f"expected one write handle for the whole download, "
                          f"got {len(modes)} opens: {modes}")
+        self.assertEqual([m for m in modes if "w" in m],
+                         [],
+                         "the sidecar was re-opened for writing after the "
+                         "download started, which truncates what it holds")
 
     def test_concurrent_writers_do_not_wedge_the_download(self):
         """The interleaving that used to freeze: two links writing segments of
@@ -283,12 +282,48 @@ class DownloadEndToEndTest(unittest.TestCase):
         with open(self.save_path, "rb") as fh:
             self.assertEqual(fh.read(), BODY)
 
+    def test_the_output_file_is_not_zero_filled_before_the_first_byte(self):
+        """Extending a file to its full size is a write of that many zeros.
+
+        A 102 GB model file used to make the engine write 102 GB of nothing
+        first: three and a half minutes of the disk at full tilt while both
+        links sat idle, the queue reading 'Downloading' and the per-link table
+        empty because no worker existed yet. The sidecar has to start at zero
+        length and grow as segments land.
+        """
+        path = os.path.join(self.dir, "nested", "deep", "out.bin")
+        dl = ParallelDownloader(health_monitor=make_monitor(1))
+        dl._create_output_file(path, 4 * 1024 ** 3)
+
+        self.assertTrue(os.path.exists(path), "output file was not created")
+        self.assertEqual(os.path.getsize(path), 0,
+                         "the file was extended before a byte arrived")
+
+    def test_a_volume_that_cannot_hold_the_file_says_so(self):
+        """Better a clear refusal than a write error forty minutes in."""
+        class _FullVolume:
+            total = used = free = 1024
+
+        with mock.patch.object(dl_module, "shutil",
+                               types.SimpleNamespace(
+                                   disk_usage=lambda p: _FullVolume())):
+            dl, task = self._download()
+
+        self.assertEqual(task.status, "failed", f"outcome={self.outcome}")
+        errors = [e for kind, e in self.outcome if kind == "error"]
+        self.assertTrue(errors, f"nothing was reported to the caller: {self.outcome}")
+        self.assertIn("free space", errors[0].lower(), errors[0])
+        self.assertFalse(os.path.exists(self.save_path + PART_SUFFIX),
+                         "a download that never started left a sidecar behind")
+
     def test_part_sidecar_becomes_the_final_name(self):
         """The destination must not exist until the last byte is verified, and
         no sidecar may survive a successful download."""
         dl, task = self._download()
 
         self.assertTrue(os.path.exists(self.save_path))
+        self.assertEqual(os.path.getsize(self.save_path), SIZE,
+                         "a file that grew as segments landed ended the wrong length")
         leftovers = [n for n in os.listdir(self.dir) if ".linkfusion.part" in n]
         self.assertEqual(leftovers, [], f"sidecar left behind: {leftovers}")
         self.assertTrue(getattr(task, "_finalized", False))

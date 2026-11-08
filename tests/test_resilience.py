@@ -248,7 +248,7 @@ class DownloaderTestCase(unittest.TestCase):
         task._segment_queue = queue.Queue()
         for segment in task.chunks:
             task._segment_queue.put(segment)
-        dl._preallocate_file(task.write_path, total)
+        dl._create_output_file(task.write_path, total)
         # run() opens one shared write handle for the download; assembling a
         # task by hand has to mirror that too.
         dl._open_part_file(task)

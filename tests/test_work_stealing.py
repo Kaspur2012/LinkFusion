@@ -102,7 +102,7 @@ def make_task(downloader: ParallelDownloader, save_path: str, total_size: int):
             "last_speed_time": time.time(),
             "last_speed_bytes": 0,
         }
-    downloader._preallocate_file(save_path, total_size)
+    downloader._create_output_file(save_path, total_size)
     # run() opens one shared write handle for the download; assembling a task
     # by hand has to mirror that too.
     downloader._open_part_file(task)
