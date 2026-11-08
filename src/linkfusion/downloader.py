@@ -42,6 +42,7 @@ import requests
 from linkfusion.models import LinkStatus, DownloadChunk, DownloadTask
 from linkfusion.nic import SocketBinder, _make_session
 from linkfusion.health import HealthMonitor
+from linkfusion.session import DownloadRecord, FLUSH_INTERVAL, PART_SUFFIX
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +67,8 @@ STALL_TIMEOUT = 180.0         # abort if not a single byte moves for this long
 LINK_POLL_INTERVAL = 1.0      # how often a parked worker re-checks its link
 CANCEL_JOIN_BUDGET = 5.0      # total seconds cancel() will wait for workers
 
-# Suffix used while downloading; renamed away only on success
-PART_SUFFIX = ".linkfusion.part"
+# Suffix used while downloading; renamed away only on success. Named in
+# linkfusion.session, which also names the progress record that sits beside it.
 
 # HTTP statuses that are worth retrying rather than giving up on
 TRANSIENT_STATUS = {408, 425, 429}
@@ -233,6 +234,17 @@ class ParallelDownloader:
         task._part_path = task.save_path + PART_SUFFIX
         task._file = None
         task._file_lock = threading.Lock()
+        # Resume bookkeeping. What is already on disk is discovered in
+        # _prepare_resume, from the record sitting beside the file, rather than
+        # from anything the caller remembers: the app may have been closed and
+        # reopened between those two things happening.
+        task._record = None
+        task._resumed_bytes = 0
+        task._head_headers = {}
+        task._progress_written = 0.0
+        task._progress_count = -1
+        task._flush_in_flight = False
+        task.resume_note = ""
 
         try:
             return self._run_inner(task)
@@ -260,6 +272,9 @@ class ParallelDownloader:
             task.end_time = time.time()
             return task
 
+        # Step 1b: Anything already on disk worth continuing from?
+        record = self._prepare_resume(task)
+
         # Step 2: Get available links
         links = self._get_available_links()
         if not links:
@@ -281,9 +296,19 @@ class ParallelDownloader:
             )]
         task.chunks = segments
 
-        # Step 4: Create shared segment queue
+        # Segments the record says are already in the file are never fetched
+        # again. A segment counts only when one finished range covers all of
+        # it: ranges are recorded per Range request, so a segment assembled
+        # from two halves fetched at two different times is not evidence that
+        # the seam was ever written.
+        if record is not None:
+            task._resumed_bytes = self._apply_resume(task, segments, record)
+
+        # Step 4: Create shared segment queue — what is still outstanding.
         task._segment_queue = queue.Queue()
         for seg in segments:
+            if seg.status == "complete":
+                continue
             task._segment_queue.put(seg)
 
         # Step 5: Per-link stats tracking (for GUI aggregate display)
@@ -294,12 +319,23 @@ class ParallelDownloader:
         logger.info(f"Starting download: {task.url}")
         logger.info(f"File size: {task.total_size} bytes")
         logger.info(f"Segments: {len(segments)}, Links: {len(links)}")
+        if task._resumed_bytes:
+            logger.info(f"Continuing from disk: {task._resumed_bytes} bytes "
+                        f"already downloaded ({task.progress * 100:.1f}%)")
 
         # Step 6: Create the .part output file and open it once for the whole
         # download (see _create_output_file for why it is not extended up
         # front, and _write_at for why it is not opened per segment).
-        self._create_output_file(task.write_path, task.total_size)
+        self._create_output_file(task.write_path, task.total_size,
+                                 already_on_disk=task._resumed_bytes)
         self._open_part_file(task)
+
+        # Step 6b: The record for this download — the one being continued, or a
+        # fresh one carrying the server's own description of the file, which is
+        # what a later run checks the file against before trusting any bytes.
+        task._record = record or self._new_record(task)
+        if record is None:
+            task._record.write([])
 
         # Step 7: Start one worker thread per LINK (not per segment)
         for link in links:
@@ -360,6 +396,13 @@ class ParallelDownloader:
         # Auto-delete incomplete file (the .part sidecar, and the destination
         # only if we had already renamed onto it)
         self._close_file(task)
+        # Then write down what is on disk, now that nothing else is writing to
+        # it: the workers have been joined and our own handle is closed, which
+        # is the only moment asking for the data to be flushed is safe (see
+        # DownloadRecord.write). Whatever happens next, this is the last answer
+        # — kept, it is what a later start continues from; deleted, the record
+        # goes with the file.
+        self.flush_progress(task, force=True, sync=True)
         if delete_file:
             for path in (task.write_path, task.save_path if getattr(task, '_finalized', False) else None):
                 if not path or not os.path.exists(path):
@@ -369,6 +412,12 @@ class ParallelDownloader:
                     logger.info(f"Cleaned up partial file: {path}")
                 except Exception as e:
                     logger.warning(f"Could not delete partial file: {e}")
+            self._retire_record(task)
+        else:
+            record = getattr(task, "_record", None)
+            if record is not None and record.ranges:
+                logger.info(f"Kept partial data for a later start: "
+                            f"{task.write_path} ({record.describe()})")
 
         # Fire cancelled callback
         if self._on_cancelled:
@@ -389,6 +438,11 @@ class ParallelDownloader:
             return False
         task._pause_event.set()
         task.status = "paused"
+        # Write the pause down where a later start can find it: pausing and
+        # then closing the program is exactly the case the user means by
+        # "remember where I was", and nothing else would have been written yet
+        # if the pause came less than a flush interval after the last segment.
+        self.flush_progress(task, force=True)
         logger.info(f"Download paused: {task.url}")
         return True
 
@@ -405,6 +459,131 @@ class ParallelDownloader:
         task.status = "downloading"
         logger.info(f"Download resumed: {task.url}")
         return True
+
+    # ---------------------------------------------------------------- resume
+
+    def _prepare_resume(self, task: DownloadTask) -> Optional[DownloadRecord]:
+        """Find progress left on disk and decide whether it may be used.
+
+        Returns the record to skip bytes from, or None to fetch the whole file.
+        Progress that fails the check is deleted instead of left to be
+        re-examined at every start: once the file on the server is a different
+        file, every byte already held belongs to the one that used to be there.
+        """
+        record = DownloadRecord.load_for(task.save_path)
+        if record is None:
+            return None
+
+        part = getattr(task, "_part_path", None) or task.write_path
+        try:
+            part_size = os.path.getsize(part)
+        except OSError:
+            part_size = 0
+
+        reason = record.why_not_usable_for(task.url, task.total_size,
+                                           getattr(task, "_head_headers", {}),
+                                           part_size)
+        if reason is None:
+            return record
+
+        note = (f"Starting {os.path.basename(task.save_path)} from the "
+                f"beginning: {reason}")
+        logger.warning(note)
+        task.resume_note = note
+        record.discard()
+        return None
+
+    def _apply_resume(self, task: DownloadTask, segments: List[DownloadChunk],
+                      record: DownloadRecord) -> int:
+        """Mark the segments already on disk as complete; return their bytes.
+
+        Runs while there is still one thread in the process, so no lock. The
+        segments carry their full size as downloaded_bytes because that is what
+        the progress figures are summed from — bytes this run will never fetch,
+        and combined_throughput discounts them for the same reason.
+        """
+        resumed = 0
+        for seg in segments:
+            if record.covers(seg.start_byte, seg.end_byte):
+                seg.status = "complete"
+                seg.downloaded_bytes = seg.size
+                resumed += seg.size
+        task.total_downloaded = resumed
+        return resumed
+
+    def _new_record(self, task: DownloadTask) -> DownloadRecord:
+        """A record carrying the server's own description of this file."""
+        headers = getattr(task, "_head_headers", {}) or {}
+        lowered = {str(k).lower(): str(v) for k, v in headers.items()
+                   if k is not None and v is not None}
+        return DownloadRecord(
+            url=task.url,
+            save_path=task.save_path,
+            total_size=task.total_size,
+            segment_size=self.segment_size,
+            etag=lowered.get("etag", ""),
+            last_modified=lowered.get("last-modified", ""),
+        )
+
+    def flush_progress(self, task: DownloadTask, force: bool = False,
+                       sync: bool = False) -> bool:
+        """Write down which ranges of this download are on disk right now.
+
+        Called on a pause, on a partial file that is being kept, on a failure,
+        and every FLUSH_INTERVAL while bytes are moving, so that closing the
+        program — or having it closed by a crash — costs the seconds since the
+        last write rather than the whole download. Never fatal: a record that
+        cannot be written means a longer download later, not a failed one now.
+
+        `sync` is for the one caller that has stopped the writers and closed
+        the file: see DownloadRecord.write for why nobody else can afford it.
+        """
+        record = getattr(task, "_record", None)
+        if record is None:
+            return False
+        if not force and task.status in ("cancelled", "complete"):
+            # The record went away with the finished file, or with the partial
+            # one that was deleted. Nothing left to describe.
+            return False
+        with self._lock:
+            finished = [c for c in task.chunks if c.is_complete]
+            ranges = [(c.start_byte, c.end_byte) for c in finished]
+            task._progress_count = len(finished)
+        if not force and ranges == record.ranges:
+            return False   # nothing has finished since the last write
+        task._progress_written = time.time()
+        return record.write(ranges, sync=sync)
+
+    def _schedule_progress_flush(self, task: DownloadTask):
+        """Take the periodic write off the thread that reports progress.
+
+        It is a small file and a rename, but a scanning antivirus or a busy
+        disk can hold either up for long enough to be felt as a progress bar
+        that has stopped, and the reporting loop has no reason to wait for one.
+        One writer at a time per download: whatever finished while a write was
+        running is simply in the next one.
+        """
+        if getattr(task, "_flush_in_flight", False):
+            return
+        task._flush_in_flight = True
+
+        def _record_now():
+            try:
+                self.flush_progress(task)
+            except Exception:
+                logger.exception("Could not record download progress")
+            finally:
+                task._flush_in_flight = False
+
+        threading.Thread(target=_record_now, name="progress-recorder",
+                         daemon=True).start()
+
+    def _retire_record(self, task: DownloadTask):
+        """The file is finished, or thrown away: nothing is left to continue."""
+        record = getattr(task, "_record", None)
+        if record is not None:
+            record.discard()
+            task._record = None
 
     # ---------------------------------------------------------------- setup
 
@@ -438,6 +617,9 @@ class ParallelDownloader:
                         f" for {task.url}")
 
             task.total_size = result["content_length"]
+            # Kept for the resume check: the validators a later run compares
+            # the file against before it trusts a single byte of progress.
+            task._head_headers = result.get("headers") or {}
 
             if not result["accept_ranges"]:
                 logger.warning("Server does not support Range requests. "
@@ -499,7 +681,7 @@ class ParallelDownloader:
             start = end + 1
         return segments
 
-    def _create_output_file(self, path: str, size: int):
+    def _create_output_file(self, path: str, size: int, already_on_disk: int = 0):
         """Create the sidecar at zero length, and refuse a volume that cannot
         hold the download.
 
@@ -522,13 +704,19 @@ class ParallelDownloader:
         """
         parent = Path(path).parent
         parent.mkdir(parents=True, exist_ok=True)
-        if size:
+        # A continued download only needs room for what is still missing, or
+        # restarting a 100 GB file that is 90% done would be refused on the
+        # volume that has been holding its 90 GB all along.
+        still_needed = max(0, int(size) - int(already_on_disk))
+        if still_needed:
             free = shutil.disk_usage(parent).free
-            if free < size:
+            if free < still_needed:
                 raise OSError(
-                    f"Not enough free space on {parent}: this file is "
-                    f"{size / 1e9:.1f} GB and the volume has {free / 1e9:.1f} "
-                    f"GB free")
+                    f"Not enough free space on {parent}: this file still "
+                    f"needs {still_needed / 1e9:.1f} GB and the volume has "
+                    f"{free / 1e9:.1f} GB free")
+        # Touch, never truncate: on a continued download the bytes already in
+        # this file are the reason there is a record to continue from.
         Path(path).touch()
 
     def _open_part_file(self, task: DownloadTask):
@@ -1119,6 +1307,10 @@ class ParallelDownloader:
         # Terminal means the workers have nothing left to do — including any
         # that are parked waiting for a link to come back.
         task._cancel_event.set()
+        # A failure is not the end of the file: what was downloaded is written
+        # down and kept, so starting the same URL again continues instead of
+        # paying for a lost connection all over again.
+        self.flush_progress(task, force=True)
         self._close_file(task)
         logger.error(f"Download failed: {message}")
         self._fire(self._on_error, task, message)
@@ -1186,7 +1378,12 @@ class ParallelDownloader:
 
                 elapsed = task.elapsed_time
                 if elapsed > 0:
-                    task.combined_throughput = task.total_downloaded / elapsed
+                    # Bytes carried over from an earlier run were not fetched
+                    # during this elapsed time. Counting them would report a
+                    # resumed download as having moved at its own size.
+                    fetched = (task.total_downloaded
+                               - getattr(task, "_resumed_bytes", 0))
+                    task.combined_throughput = max(0.0, fetched) / elapsed
 
                 complete_count = sum(1 for c in task.chunks if c.is_complete)
                 failed_count = sum(1 for c in task.chunks if c.is_failed)
@@ -1210,6 +1407,7 @@ class ParallelDownloader:
                         return
 
                     self._finalize_file(task)
+                    self._retire_record(task)
                     task.status = "complete"
                     task.end_time = time.time()
                     task._cancel_event.set()   # release parked/idle workers
@@ -1257,6 +1455,15 @@ class ParallelDownloader:
                         not task._segment_queue.empty()):
                         self._fail(task, "All links failed — no workers remain")
                         return
+
+            # Durable progress: written when segments have finished since the
+            # last write, and not more often than every flush interval. However
+            # a download ends — closed, killed, or outlived by its links — it
+            # is now only as out of date as that write.
+            if (complete_count != getattr(task, "_progress_count", -1)
+                    and now - getattr(task, "_progress_written", 0.0)
+                    >= FLUSH_INTERVAL):
+                self._schedule_progress_flush(task)
 
             if self._on_progress:
                 try:
