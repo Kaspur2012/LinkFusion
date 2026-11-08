@@ -11,6 +11,7 @@ A Windows application that combines multiple internet connections for faster agg
 - **Per-Link Download Status** — The per-link table reports what each connection is doing now: `active`, `idle`, `stalled` (working, nothing moving), `unstable`, `down`, `done`. Bytes and speed are credited as they arrive, and drop to zero on their own when a link stops.
 - **Load-Aware Assignment** — The downloader self-balances through the segment queue; the proxy scores each link by measured throughput, latency, and current flow count.
 - **Automatic Failover** — Failed segments are retried and handed off to other links (with a bounded number of hand-offs so a task always terminates); a link that goes down parks its worker and is re-adopted mid-download when it comes back.
+- **Resume Across Restarts** — What a download has already fetched is kept, and so is the list of downloads and the settings. Close the program with something half-done, open it the next day, and the file is still in the queue with its percentage; **Start** continues from the bytes on disk instead of fetching them again.
 
 ## Requirements
 
@@ -39,19 +40,32 @@ The GUI starts the health monitor and the load balancer automatically. The SOCKS
 
 - **📡 Interfaces** — per-interface table (state, latency, packet loss, throughput) with live throughput graphs, and an *Include* checkbox that takes an interface out of rotation.
 - **⬇ Download Accelerator** — URL input, save-path picker, download queue, progress, live speed/ETA, and a per-segment status table.
-- **⚙ Settings** — operation mode (Download Accelerator / SOCKS5 Proxy / Both), proxy port with a *Restart Proxy* button, retries per segment, segment size (1–256 MB, default 96), ping interval, and throughput probe interval. *Apply Settings* applies the mode and port immediately; no restart needed.
+- **⚙ Settings** — operation mode (Download Accelerator / SOCKS5 Proxy / Both), proxy port with a *Restart Proxy* button, retries per segment, segment size (1–256 MB, default 96), ping interval, and throughput probe interval. *Apply Settings* applies the mode and port immediately and remembers the values, so the next session starts with them.
 
-Anything the GUI does unexpectedly is written to `%LOCALAPPDATA%\LinkFusion\linkfusion.log` (rotating, 1 MB × 3) — the windowed build has no console, so that file is where a download's retries and any internal error end up.
+Anything the GUI does unexpectedly is written to `%LOCALAPPDATA%\LinkFusion\linkfusion.log` (rotating, 1 MB × 3) — the windowed build has no console, so that file is where a download's retries and any internal error end up. The same folder holds `queue.json` (the download list) and `settings.json`.
 
 ### Download Queue
 
 The Download Accelerator tab is queue-driven:
 
-- Enter a URL and save path and click **Add to queue** to add as many items as you like.
-- **Start Queue** processes the items **sequentially, one file at a time, in queue order** (it auto-adds the current inputs if the queue is empty).
+- Enter a URL and save path and click **Add to queue** to add as many items as you like. Adding a file that is already listed is refused — the row is still there, and two rows for one file would be two downloads writing one partial.
+- **Start Queue** processes the items **sequentially, one file at a time, in queue order** (it auto-adds the current inputs if the queue is empty). Items that came back from the last session are started with the rest.
 - **Pause/Resume** pauses the *current* download; workers finish the block in flight and wait.
-- **Cancel Current** cancels only the current download — the rest of the queue continues.
-- Queued items can be reordered (up/down) or removed individually; **Clear Queue** stops the current download and empties the queue.
+- **Cancel Current** cancels only the current download — the rest of the queue continues — and asks what to do with the bytes so far: **Keep for later** (the default) leaves the partial file and its progress record so the download can be continued; **Delete now** removes both.
+- Queued items can be reordered (up/down) or removed individually; removing the one that is running asks the same keep-or-delete question. **Clear Queue** stops the current download, empties the queue and forgets the saved list — the half-downloaded files themselves are left alone.
+
+### Coming Back After a Restart
+
+Closing the program does not lose a download. The list is written to `%LOCALAPPDATA%\LinkFusion\queue.json`, and every part-finished file has a `<name>.linkfusion.state` record beside it listing the byte ranges that are known to be on disk. When the program opens again:
+
+- the list comes back in the order it was left in;
+- a download that was part-way is listed as **Paused** with its percentage — nothing restarts by itself, **Start** continues it from the bytes on disk;
+- a download that finished stays listed as **Finished** for as long as its file exists;
+- **Clear Queue** is what forgets the list.
+
+Saved progress is reused only when the server still answers for the same URL with the same size and the same validator (`ETag`, or `Last-Modified`). If the file was replaced upstream, the download starts over and says why in the status bar — splicing yesterday's bytes into a new version gives a file of the right size and the wrong contents. A `.part` left behind with no `.state` record is not trusted either: which parts of it are intact is unknown, so it is downloaded again.
+
+The same record is written for `--cli download`, so re-running the same command after a Ctrl+C continues from the same place.
 
 ### Command line
 
@@ -126,6 +140,7 @@ Configure browsers or applications to use SOCKS5 proxy at `127.0.0.1:1080`. All 
 | `nic.py` | NIC discovery (psutil), socket binding, HTTP(S) via `requests` with source-IP adapter |
 | `health.py` | Background interface health monitoring (TCP ping + throughput probes) |
 | `downloader.py` | Parallel segmented downloader: shared segment queue, work-stealing, pause/resume |
+| `session.py` | What survives a restart: byte-range progress records beside the partial file, the saved download list and settings, and the range arithmetic behind them |
 | `balancer.py` | Flow-level load balancer + SOCKS5 proxy server |
 | `cli.py` | Command-line interface (`nics`, `download`, `monitor`, `proxy`) |
 | `gui/main_window.py` | PyQt6 graphical interface |
@@ -135,6 +150,11 @@ Configure browsers or applications to use SOCKS5 proxy at `127.0.0.1:1080`. All 
 Plain `unittest` — no pytest, no conftest:
 
 ```bash
+# Progress records and saved state (offline, temp dirs only): range
+# arithmetic, atomic writes, and every reason a saved download can be
+# refused — replaced file, different URL, missing or truncated partial
+python tests\test_session.py
+
 # Work-stealing / segment-splitting unit tests (offline, no network)
 python tests\test_work_stealing.py
 
@@ -146,14 +166,19 @@ python tests\test_resilience.py
 # End-to-end download against a local HTTP server that supports Range
 # requests: real HEAD, real bound sockets, .part sidecar and rename,
 # a connection dropped mid-segment, a dead port, one shared write handle
-# per download (two links must not wedge each other), and Add to queue ->
-# Start driven through the real panel (no internet needed)
+# per download (two links must not wedge each other), resuming a stopped
+# download (bytes already on disk must not be fetched a second time and the
+# finished file must still match, byte for byte), a download paused, closed
+# and reopened through the real panel, and Add to queue -> Start
+# driven through the real panel (no internet needed)
 python tests\test_download_e2e.py
 
 # GUI, offscreen (no display, no bound ports): stale interface rows,
 # queue mutation, operation-mode/port handling, shutdown, the slot guard
-# that keeps a widget bug from taking the process down, and every button
-# clicked through its real signal so a mis-wired handler cannot hide
+# that keeps a widget bug from taking the process down, the download list
+# and settings as a later session reads them, and every button clicked
+# through its real signal so a mis-wired handler cannot hide. Dialogs are
+# answered by the test: an unstubbed modal blocks forever offscreen
 $env:QT_QPA_PLATFORM='offscreen'; python tests\test_gui_smoke.py
 
 # Console output: the progress bar and log lines must render (or degrade to
@@ -173,6 +198,13 @@ There are also two in-process GUI smoke scripts for the download queue (`tests\s
 5. A failed segment is retried on the same link, then handed off to other links; after a bounded number of hand-offs it fails permanently so the task always reaches a terminal state
 6. On success the `.part` file is renamed to the final name; if the server ignores `Range`, the download falls back to a single connection on the best link
 
+### Resuming a Download
+1. Each segment that completes adds its byte range to a `<dest>.linkfusion.state` record, written atomically beside the `.part` file (every 5 s, on pause, and on close)
+2. Closing the program keeps the partial bytes and writes the download list to `%LOCALAPPDATA%\LinkFusion\queue.json`
+3. On the next start the record is checked against a fresh `HEAD`: same URL, same size, same `ETag`/`Last-Modified`, and a `.part` at least as long as the highest recorded byte
+4. A segment is skipped when one recorded range covers it in full — never on "the totals add up", because a seam between two ranges is a hole. Progress is tracked as ranges, not segment numbers, so changing the segment size does not invalidate a part-finished download
+5. Bytes already on disk are credited to progress at once and left out of the reported speed, so a resumed download shows the rate it is really fetching at
+
 ### SOCKS5 Proxy Balancing
 1. Proxy listens on `127.0.0.1:1080`
 2. Client connects, SOCKS5 handshake performed
@@ -185,7 +217,8 @@ There are also two in-process GUI smoke scripts for the download queue (`tests\s
 - **Windows-only.** NIC discovery (psutil with a PowerShell `Get-NetAdapter` fallback) and source-IP socket binding are written for Windows.
 - **Segmented downloading is plain HTTP/HTTPS Range requests.** A server that ignores `Range` (no `Accept-Ranges: bytes`, or a non-`206` answer to a ranged request) degrades the download to a single connection.
 - **The SOCKS5 proxy supports `CONNECT` over IPv4 only** (IPv4 and hostname targets; IPv6 is rejected with a reply, and `BIND`/`UDP ASSOCIATE` are not supported).
-- **No resuming across app restarts.** Pause/resume works only while the app is running. Closing the app mid-download leaves a `<name>.linkfusion.part` partial file next to the destination; it is renamed to the final name on completion and deleted when a download is cancelled. The `.part` file is not picked up again.
+- **Resume survives closing the app, a crash, and a reboot — not a power cut in a five-second window.** Progress ranges are flushed every 5 s, on pause, and on close, and both saved files are written atomically, so an interrupted write cannot corrupt them. What is not covered is the gap between a range being recorded and the operating system having written those bytes to the disk: only a hard power loss (or a pulled disk) shortly after a flush can leave a range claimed but not really there. Closing the app, a crash and a normal shutdown all leave the OS cache intact, which is what a resumed download reads.
+- **A partial file is only resumable where it was left.** The progress record is a `<name>.linkfusion.state` file next to the `<name>.linkfusion.part` it describes; renaming or moving one without the other means the download starts over.
 - **Multiple NICs need per-link routing.** Binding a socket to an adapter's source IP does not change the routing decision; each link needs its own default gateway/policy-route setup, otherwise sockets bound to that adapter cannot reach the internet and their segments simply fail over to the links that can.
 - **Proxy connections on a dead link are not migrated.** When a link drops, new connections are assigned elsewhere, but an already-established TCP socket stays where it was — the application must reconnect.
 - **`dist\` is generated output, not source.** Rebuild after code changes with `pyinstaller linkfusion.spec`, which produces `dist\LinkFusion\LinkFusion.exe`. An exe built from an older tree keeps behaving like the older code, so check the timestamp before testing a fix.
