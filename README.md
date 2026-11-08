@@ -34,11 +34,13 @@ pip install -r requirements.txt
 python main.py
 ```
 
-The GUI starts the health monitor, the load balancer, and the SOCKS5 proxy (on `127.0.0.1:1080`) automatically. It has three tabs:
+The GUI starts the health monitor and the load balancer automatically. The SOCKS5 proxy listens only when the operation mode asks for it — Settings → *SOCKS5 Proxy* or *Both* and then *Apply Settings* — on the port set there (default `127.0.0.1:1080`); the status line on the Settings tab always says whether it is listening. It has three tabs:
 
-- **📡 Interfaces** — per-interface table (state, latency, packet loss, throughput) with live throughput graphs.
+- **📡 Interfaces** — per-interface table (state, latency, packet loss, throughput) with live throughput graphs, and an *Include* checkbox that takes an interface out of rotation.
 - **⬇ Download Accelerator** — URL input, save-path picker, download queue, progress, live speed/ETA, and a per-segment status table.
-- **⚙ Settings** — operation mode (Download Accelerator / SOCKS5 Proxy / Both), proxy port with a *Restart Proxy* button, retries per segment, segment size (1–256 MB, default 16), ping interval, and throughput probe interval.
+- **⚙ Settings** — operation mode (Download Accelerator / SOCKS5 Proxy / Both), proxy port with a *Restart Proxy* button, retries per segment, segment size (1–256 MB, default 16), ping interval, and throughput probe interval. *Apply Settings* applies the mode and port immediately; no restart needed.
+
+Anything the GUI does unexpectedly is written to `%LOCALAPPDATA%\LinkFusion\linkfusion.log` (rotating, 1 MB × 3) — the windowed build has no console, so that file is where a download's retries and any internal error end up.
 
 ### Download Queue
 
@@ -135,9 +137,24 @@ Plain `unittest` — no pytest, no conftest:
 # Work-stealing / segment-splitting unit tests (offline, no network)
 python tests\test_work_stealing.py
 
-# Engine resilience suite: segment termination, pause/resume,
-# proxy idle survival (offline, no admin rights, no real NICs)
+# Engine resilience suite: segment termination, reconnect/pause/resume,
+# stall detection, error classification, health monitor, proxy idle survival
+# (offline, no admin rights, no real NICs)
 python tests\test_resilience.py
+
+# End-to-end download against a local HTTP server that supports Range
+# requests: real HEAD, real bound sockets, .part sidecar and rename,
+# a connection dropped mid-segment, and a dead port (no internet needed)
+python tests\test_download_e2e.py
+
+# GUI, offscreen (no display, no bound ports): stale interface rows,
+# queue mutation, operation-mode/port handling, shutdown, and the slot
+# guard that keeps a widget bug from taking the process down
+$env:QT_QPA_PLATFORM='offscreen'; python tests\test_gui_smoke.py
+
+# Console output: the progress bar and log lines must render (or degrade to
+# ASCII) on a legacy code page such as cp1252, never raise mid-download
+python tests\test_cli_output.py
 ```
 
 There are also two in-process GUI smoke scripts for the download queue (`tests\smoke_queue_gui.py`, `tests\smoke_queue_edges.py`); they build the real window with a scripted downloader and require PyQt6 (set `QT_QPA_PLATFORM=offscreen` to run without a visible window).
@@ -167,8 +184,7 @@ There are also two in-process GUI smoke scripts for the download queue (`tests\s
 - **No resuming across app restarts.** Pause/resume works only while the app is running. Closing the app mid-download leaves a `<name>.linkfusion.part` partial file next to the destination; it is renamed to the final name on completion and deleted when a download is cancelled. The `.part` file is not picked up again.
 - **Multiple NICs need per-link routing.** Binding a socket to an adapter's source IP does not change the routing decision; each link needs its own default gateway/policy-route setup, otherwise sockets bound to that adapter cannot reach the internet and their segments simply fail over to the links that can.
 - **Proxy connections on a dead link are not migrated.** When a link drops, new connections are assigned elsewhere, but an already-established TCP socket stays where it was — the application must reconnect.
-- **The prebuilt `.exe` under `dist\` is a snapshot** of an older build. Rebuild after code changes with `pyinstaller linkfusion.spec` (produces `dist\LinkFusion\LinkFusion.exe`).
-- The CLI progress bar uses block-drawing characters that cannot be encoded on a legacy Windows console codepage (e.g. cp1252); the download still works, only the progress printout fails on such consoles.
+- **`dist\` is generated output, not source.** Rebuild after code changes with `pyinstaller linkfusion.spec`, which produces `dist\LinkFusion\LinkFusion.exe`. An exe built from an older tree keeps behaving like the older code, so check the timestamp before testing a fix.
 
 ## License
 
