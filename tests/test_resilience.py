@@ -30,6 +30,8 @@ from linkfusion.downloader import (
     PermanentDownloadError,
     TransientDownloadError,
     PART_SUFFIX,
+    LINK_DOWNLOADING,
+    LINK_PARKED,
     classify_error,
 )
 from linkfusion.models import LinkStatus, LinkState
@@ -231,11 +233,7 @@ class DownloaderTestCase(unittest.TestCase):
         task._threads = []
         task._workers = {}
         task._active_sessions = []
-        task._link_stats = {
-            name: {"bytes_downloaded": 0, "segments_completed": 0, "current_speed": 0,
-                   "last_speed_time": time.time(), "last_speed_bytes": 0}
-            for name in link_names
-        }
+        task._link_stats = {name: dl._new_link_stats() for name in link_names}
         task.status = "downloading"
         task.start_time = time.time()
         task.total_size = total
@@ -433,6 +431,34 @@ class ReconnectTest(DownloaderTestCase):
         self.assertIn("10.9.9.9", RangeSession.ips_used,
                       "worker kept using the address it started with")
 
+    def test_a_dropped_link_reports_itself_parked(self):
+        """The per-link row is what the download panel reads.
+
+        It used to be inferred from 'this link finished a segment once', so a
+        link that had been gone for two minutes still read active. The worker
+        now publishes its own state as it parks, and stops being billed.
+        """
+        links = self.make_links(("L1", "10.0.0.1"), ("L2", "10.0.0.2"))
+        monitor = FakeMonitor(links)
+        dl = self.make_dl(monitor=monitor, reconnect_patience=30.0, stall_timeout=30.0)
+        task = self.make_task(dl, 4 * MB, ["L1", "L2"])
+
+        RangeSession.delay = 0.02
+        self.start_workers(dl, task, links)
+        self.assert_eventually(
+            lambda: (task._link_stats["L1"]["state"] == LINK_DOWNLOADING
+                     and task._link_stats["L2"]["state"] == LINK_DOWNLOADING),
+            "no link ever reported itself downloading", timeout=10)
+
+        monitor.flip("L1", LinkState.DOWN)
+        self.assert_eventually(lambda: task._link_stats["L1"]["state"] == LINK_PARKED,
+                               "a downed link did not report itself parked", timeout=8)
+
+        settled = task._link_stats["L1"]["bytes_downloaded"]
+        time.sleep(0.5)
+        self.assertEqual(task._link_stats["L1"]["bytes_downloaded"], settled,
+                         "a parked link kept being credited with bytes")
+
     def test_parked_worker_gives_up_after_patience(self):
         """Parking is not infinite: a link that never returns fails the task."""
         links = self.make_links(("L1", "10.0.0.1"))
@@ -514,6 +540,104 @@ class ReconnectTest(DownloaderTestCase):
 
         self.assertEqual(task.status, "complete",
                          "a truncated response was accepted as a complete segment")
+
+
+# --------------------------------------------------------------------------- #
+# 2b. What each link's row says while the download is running
+# --------------------------------------------------------------------------- #
+
+class LinkReportingTest(DownloaderTestCase):
+
+    def test_a_link_is_credited_before_its_segment_finishes(self):
+        """Bytes used to reach the row only when the whole segment did.
+
+        On a 16 MB segment that is tens of seconds of a panel showing nothing,
+        and a link that dies mid-segment freezes at the speed it died at.
+        """
+        links = self.make_links(("L1", "10.0.0.1"))
+        monitor = FakeMonitor(links)
+        dl = self.make_dl(monitor=monitor, segment_size=4 * MB,
+                          reconnect_patience=30.0, stall_timeout=60.0)
+        task = self.make_task(dl, 4 * MB, ["L1"])
+        self.assertEqual(len(task.chunks), 1, "expected one 4 MB segment")
+
+        # Serve just past the credit threshold, then stop answering: the worker
+        # is genuinely blocked mid-body, which is what this is about.
+        RangeSession.delay = 0.01
+        RangeSession.stalled = True
+        RangeSession.stall_after = dl_module.LINK_BYTE_CREDIT // 65536 + 1
+
+        self.start_workers(dl, task, links)
+        try:
+            self.assert_eventually(
+                lambda: (task._link_stats["L1"]["bytes_downloaded"]
+                         >= dl_module.LINK_BYTE_CREDIT),
+                "the link reported nothing while its segment was still running",
+                timeout=10)
+            stats = task._link_stats["L1"]
+            self.assertEqual(task.chunks[0].status, "downloading",
+                             "the segment had already ended; nothing was proven")
+            self.assertEqual(stats["segments_completed"], 0)
+            self.assertLess(stats["bytes_downloaded"], 4 * MB,
+                            "the whole segment was billed in one go after all")
+        finally:
+            RangeSession.stalled = False
+            RangeSession.release.set()
+
+    def test_a_refetched_range_is_not_billed_twice(self):
+        """A retry pulls the same territory again; the row must not double it."""
+        dl = self.make_dl(segment_size=4 * MB)
+        task = self.make_task(dl, 4 * MB, ["L1"])
+        seg = task.chunks[0]
+
+        dl._bill_bytes(task, "L1", seg, 1 * MB)     # first attempt got this far
+        dl._bill_bytes(task, "L1", seg, 1 * MB)     # the retry refetches it
+        dl._bill_bytes(task, "L1", seg, 9 * MB)     # and more than the range owes
+
+        self.assertEqual(task._link_stats["L1"]["bytes_downloaded"], 4 * MB,
+                         "a link was billed more than the range it covers")
+
+    def test_a_burst_is_not_stated_as_an_impossible_speed(self):
+        """Credits land per megabyte, so four of them can land in a millisecond.
+
+        Bytes should show immediately; a speed should not be quoted over a
+        span too short to mean anything, which is how a row came to advertise
+        17 MB/s on a 2 MB/s connection.
+        """
+        dl = self.make_dl(segment_size=8 * MB)
+        task = self.make_task(dl, 8 * MB, ["L1"])
+        seg = task.chunks[0]
+
+        for _ in range(4):
+            dl._bill_bytes(task, "L1", seg, 1 * MB)     # all within milliseconds
+
+        stats = task._link_stats["L1"]
+        self.assertEqual(stats["bytes_downloaded"], 4 * MB,
+                         "the bytes themselves were held back with the speed")
+        self.assertEqual(stats["current_speed"], 0,
+                         "a speed was quoted over a window too short to mean it")
+
+        stats["last_speed_time"] -= dl_module.LINK_SPEED_WINDOW   # a second passes
+        dl._bill_bytes(task, "L1", seg, 1 * MB)
+
+        self.assertAlmostEqual(task._link_stats["L1"]["current_speed"], 5 * MB,
+                               delta=0.1 * MB,
+                               msg="the speed did not catch up over a real span")
+
+    def test_a_link_adopted_mid_download_gets_a_row(self):
+        """A connection that appears after the download started has to count."""
+        dl = self.make_dl()
+        task = self.make_task(dl, 1 * MB, ["L1"])
+        late = LinkStatus(name="L2", ip_address="10.0.0.2", state=LinkState.UP)
+
+        dl._spawn_worker(task, late)      # as _adopt_returning_links does
+        try:
+            self.assertIn("L2", task._link_stats,
+                          "an adopted link had nowhere for its bytes to go")
+            dl._credit_bytes(task, "L2", 1024)
+            self.assertEqual(task._link_stats["L2"]["bytes_downloaded"], 1024)
+        finally:
+            task._cancel_event.set()
 
 
 # --------------------------------------------------------------------------- #

@@ -93,15 +93,8 @@ def make_task(downloader: ParallelDownloader, save_path: str, total_size: int):
     task._segment_queue = queue.Queue()
     for seg in task.chunks:
         task._segment_queue.put(seg)
-    task._link_stats = {}
-    for name in ("fast", "slow"):
-        task._link_stats[name] = {
-            "bytes_downloaded": 0,
-            "segments_completed": 0,
-            "current_speed": 0,
-            "last_speed_time": time.time(),
-            "last_speed_bytes": 0,
-        }
+    task._link_stats = {name: downloader._new_link_stats()
+                        for name in ("fast", "slow")}
     downloader._create_output_file(save_path, total_size)
     # run() opens one shared write handle for the download; assembling a task
     # by hand has to mirror that too.

@@ -70,6 +70,27 @@ TRANSIENT_STATUS = {408, 425, 429}
 
 RETRY_BACKOFF_CAP = 10.0      # cap for the exponential retry backoff
 
+# What a download's worker for a given link is doing right now, published per
+# link in task._link_stats. This is the worker's own state, not the health
+# monitor's opinion of the link: 'parked' means this download stopped pulling
+# work on that link because the link went away.
+LINK_STARTING = "starting"
+LINK_DOWNLOADING = "downloading"
+LINK_IDLE = "idle"          # link is fine, this download just has nothing for it
+LINK_PARKED = "parked"      # link went away; worker is waiting for it back
+LINK_DONE = "done"
+LINK_STOPPED = "stopped"
+
+# Bytes a worker accumulates before it reports them, so a 64 KiB read loop
+# does not take the download lock 250 times a second. A second is ~15 MB of
+# traffic, several UI ticks, and nothing a viewer would notice.
+LINK_BYTE_CREDIT = 1024 * 1024
+
+# Shortest span a link's speed is measured over. Credits land every
+# LINK_BYTE_CREDIT bytes, so a fast link can land two of them inside a few
+# milliseconds, and a megabyte over three milliseconds renders as 300 MB/s.
+LINK_SPEED_WINDOW = 1.0
+
 
 class PermanentDownloadError(Exception):
     """The server refused this file/range — retrying it will not help."""
@@ -264,13 +285,7 @@ class ParallelDownloader:
         # Step 5: Per-link stats tracking (for GUI aggregate display)
         task._link_stats: Dict[str, Dict] = {}
         for link in links:
-            task._link_stats[link.name] = {
-                "bytes_downloaded": 0,
-                "segments_completed": 0,
-                "current_speed": 0,
-                "last_speed_time": time.time(),
-                "last_speed_bytes": 0,
-            }
+            task._link_stats[link.name] = self._new_link_stats()
 
         logger.info(f"Starting download: {task.url}")
         logger.info(f"File size: {task.total_size} bytes")
@@ -296,6 +311,12 @@ class ParallelDownloader:
 
     def _spawn_worker(self, task: DownloadTask, link: LinkStatus) -> threading.Thread:
         """Start a worker for a link and register it (used at start and on adopt)."""
+        # An adopted link may never have been part of this download, so it
+        # needs a stats row before its first byte has anywhere to be counted.
+        with self._lock:
+            stats = self._ensure_link_stats(task, link.name)
+            if stats and stats.get("state") in (LINK_DONE, LINK_STOPPED):
+                stats["state"] = LINK_STARTING
         t = threading.Thread(target=self._link_worker, args=(task, link),
                              daemon=True, name=f"worker-{link.name}")
         task._threads.append(t)
@@ -581,6 +602,7 @@ class ParallelDownloader:
         while not task._cancel_event.is_set():
             if getattr(task, "_fatal_error", None):
                 logger.info(f"Worker {link_name}: download already failed, exiting")
+                self._set_link_state(task, link_name, LINK_STOPPED)
                 return
 
             # Wait if paused
@@ -591,18 +613,24 @@ class ParallelDownloader:
             # Wait if our link is down (only meaningful with a health monitor)
             if self.health_monitor and not self._link_is_usable(task, link_name):
                 logger.warning(f"Worker {link_name}: link is down, parking")
+                self._set_link_state(task, link_name, LINK_PARKED)
                 if not self._wait_for_link(task, link_name):
+                    self._set_link_state(task, link_name, LINK_STOPPED)
                     return
                 logger.info(f"Worker {link_name}: link is back, resuming")
+                self._set_link_state(task, link_name, LINK_IDLE)
                 continue
 
             # Resolve the NIC IP every iteration: after a reconnect the adapter
             # can come back with a different address.
             nic_ip = self._find_nic_ip(link_name)
             if not nic_ip:
+                self._set_link_state(task, link_name, LINK_PARKED)
                 if not self._wait_for_link(task, link_name):
                     logger.error(f"Could not find NIC IP for {link_name}")
+                    self._set_link_state(task, link_name, LINK_STOPPED)
                     return
+                self._set_link_state(task, link_name, LINK_IDLE)
                 continue
 
             # Pull next segment from queue (blocking with timeout so we can
@@ -612,6 +640,7 @@ class ParallelDownloader:
             except queue.Empty:
                 if self._try_steal_segment(task):
                     continue  # victim will push the stolen remainder onto the queue
+                self._set_link_state(task, link_name, LINK_IDLE)
                 with self._lock:
                     still_active = any(
                         c.status in ("downloading", "retrying", "pending")
@@ -619,6 +648,7 @@ class ParallelDownloader:
                     )
                 if not still_active:
                     logger.info(f"Worker {link.name}: no more work, exiting")
+                    self._set_link_state(task, link_name, LINK_DONE)
                     return
                 continue  # something's still in flight elsewhere; keep polling
 
@@ -632,6 +662,7 @@ class ParallelDownloader:
                 segment.link_name = link.name
                 segment.steal_claimed = False
                 segment.steal_requested_at = None
+            self._set_link_state(task, link_name, LINK_DOWNLOADING)
 
             # Download the segment
             self._download_segment(task, segment, nic_ip, link)
@@ -674,6 +705,11 @@ class ParallelDownloader:
                     )
 
                 downloaded = 0
+                pending = 0
+                # Bytes already reported for this range, by this or an earlier
+                # attempt. Capping at segment.size means a retry that refetches
+                # a discarded prefix cannot bill the link twice.
+                segment._credited_bytes = getattr(segment, "_credited_bytes", 0)
 
                 stolen_break = False
                 paused_break = False
@@ -684,6 +720,13 @@ class ParallelDownloader:
                     downloaded += len(body_chunk)
                     segment.downloaded_bytes = downloaded
                     task._last_byte_ts = time.time()
+
+                    # Report as it happens. Whoever is watching needs to see
+                    # this link move, and see it stop, within a UI tick.
+                    pending += len(body_chunk)
+                    if pending >= LINK_BYTE_CREDIT:
+                        self._bill_bytes(task, link.name, segment, pending)
+                        pending = 0
 
                     # Mid-stream steal check: an idle worker asked us to stop
                     # early so it can take the tail of this segment
@@ -709,6 +752,13 @@ class ParallelDownloader:
                 # Remove session from active list
                 self._drop_session(task, session)
                 session = None
+
+                # Whatever sits under the credit threshold: those bytes are on
+                # disk, so the link gets them whether the segment finished, was
+                # stolen, or was cut short by a pause.
+                if pending:
+                    self._bill_bytes(task, link.name, segment, pending)
+                    pending = 0
 
                 if task._cancel_event.is_set():
                     segment.status = "cancelled"
@@ -736,7 +786,7 @@ class ParallelDownloader:
                     logger.info(f"Segment {segment.start_byte}-{segment.end_byte} complete "
                                f"({downloaded} bytes via {link.name})")
 
-                    self._credit_link(task, link.name, downloaded)
+                    self._complete_segment_on_link(task, link.name, segment)
 
                     if self._on_chunk_complete:
                         self._on_chunk_complete(segment)
@@ -800,22 +850,105 @@ class ParallelDownloader:
             if hasattr(task, '_active_sessions') and session in task._active_sessions:
                 task._active_sessions.remove(session)
 
-    def _credit_link(self, task: DownloadTask, link_name: str, nbytes: int):
-        """Add completed bytes to per-link stats and recompute its speed."""
+    def _new_link_stats(self) -> Dict:
+        return {
+            "bytes_downloaded": 0,
+            "segments_completed": 0,
+            "current_speed": 0,
+            "last_speed_time": time.time(),
+            "last_speed_bytes": 0,
+            "state": LINK_STARTING,
+            "last_byte_ts": 0.0,
+        }
+
+    def _ensure_link_stats(self, task: DownloadTask, link_name: str) -> Dict:
+        """Stats row for a link, created if this download has not seen it.
+
+        A NIC can become usable after the download started, and its worker is
+        adopted mid-flight; without a row here its bytes would be credited to
+        nothing and the link would never appear in the panel.
+        """
+        stats = getattr(task, "_link_stats", None)
+        if stats is None:
+            return {}
+        row = stats.get(link_name)
+        if row is None:
+            row = self._new_link_stats()
+            stats[link_name] = row
+        return row
+
+    def _set_link_state(self, task: DownloadTask, link_name: str, state: str):
+        """Publish what this download's worker for a link is doing."""
         with self._lock:
-            stats = task._link_stats.get(link_name)
+            stats = self._ensure_link_stats(task, link_name)
+            if stats:
+                stats["state"] = state
+
+    def _credit_bytes(self, task: DownloadTask, link_name: str, nbytes: int):
+        """Report bytes as they arrive, not when a segment finishes.
+
+        A 16 MB segment on a slow link is tens of seconds, and a link that has
+        been dead for a minute kept showing the speed it had when it died. The
+        worker flushes every LINK_BYTE_CREDIT bytes, so what a viewer reads is
+        current, and the timestamp tells it how current.
+        """
+        if nbytes <= 0:
+            return
+        with self._lock:
+            stats = self._ensure_link_stats(task, link_name)
             if not stats:
                 return
             stats["bytes_downloaded"] += nbytes
+            stats["last_byte_ts"] = time.time()
+            self._recompute_link_speed(stats)
+
+    def _bill_bytes(self, task: DownloadTask, link_name: str,
+                    segment: DownloadChunk, nbytes: int):
+        """Credit a link for bytes, but never more than the range still owes.
+
+        A retry refetches from the start of the segment, so the same territory
+        can pass through two links. It really was pulled twice; it must only be
+        counted once, or per-link bytes drift above the file's own progress.
+        """
+        credited = getattr(segment, "_credited_bytes", 0)
+        billed = min(nbytes, max(0, segment.size - credited))
+        if billed:
+            segment._credited_bytes = credited + billed
+            self._credit_bytes(task, link_name, billed)
+
+    @staticmethod
+    def _recompute_link_speed(stats: Dict):
+        """Roll the link's speed forward, no more often than per second.
+
+        The value is bytes over the span since it was last stated, so the
+        floor is what keeps a burst of credits from reading as three digits.
+        A link that stops crediting keeps its last speed; the panel is what
+        decides that a link which has gone quiet is no longer moving.
+        """
+        now = time.time()
+        dt = now - stats["last_speed_time"]
+        if dt >= LINK_SPEED_WINDOW:
+            stats["current_speed"] = (
+                (stats["bytes_downloaded"] - stats["last_speed_bytes"]) / dt
+            )
+            stats["last_speed_time"] = now
+            stats["last_speed_bytes"] = stats["bytes_downloaded"]
+
+    def _complete_segment_on_link(self, task: DownloadTask, link_name: str,
+                                  segment: DownloadChunk):
+        """Record a finished segment and credit whatever the byte flushes
+        did not cover (the last partial megabyte, or a remainder this link
+        fetched after another one was cut off)."""
+        with self._lock:
+            stats = self._ensure_link_stats(task, link_name)
+            if not stats:
+                return
+            credited = getattr(segment, "_credited_bytes", 0)
+            stats["bytes_downloaded"] += max(0, segment.size - credited)
             stats["segments_completed"] += 1
-            now = time.time()
-            dt = now - stats["last_speed_time"]
-            if dt > 0:
-                stats["current_speed"] = (
-                    (stats["bytes_downloaded"] - stats["last_speed_bytes"]) / dt
-                )
-                stats["last_speed_time"] = now
-                stats["last_speed_bytes"] = stats["bytes_downloaded"]
+            stats["state"] = LINK_DOWNLOADING
+            stats["last_byte_ts"] = time.time()
+            self._recompute_link_speed(stats)
 
     def _requeue_segment(self, task: DownloadTask, segment: DownloadChunk,
                          reason: str, reset: bool = True) -> bool:
@@ -936,7 +1069,9 @@ class ParallelDownloader:
             )
             task.chunks.append(remainder)
 
-        self._credit_link(task, link.name, downloaded)
+        # The bytes were already billed as they arrived; this only records the
+        # completed (now shrunk) segment against the link.
+        self._complete_segment_on_link(task, link.name, segment)
 
         task._segment_queue.put(remainder)
         logger.info(f"{'Steal' if reason == 'steal' else 'Pause'} complete: "
