@@ -9,6 +9,7 @@ import time
 import os
 import threading
 
+from linkfusion import session
 from linkfusion.downloader import ParallelDownloader
 from linkfusion.health import HealthMonitor
 from linkfusion.balancer import LoadBalancer, SOCKS5Proxy
@@ -172,8 +173,15 @@ def cmd_download(args):
         try:
             time.sleep(0.5)
         except KeyboardInterrupt:
-            print("\n\nCancelling download...")
-            downloader.cancel(task)
+            # Ctrl+C means "stop", not "throw away everything that came down".
+            # The partial file and its progress record stay where they are, so
+            # re-running the same command continues from here rather than
+            # starting a 40 GB download again.
+            print("\n\nStopping download...")
+            downloader.cancel(task, delete_file=False)
+            print(f"Kept what was downloaded in "
+                  f"{session.part_path_for(task.save_path)}")
+            print("Re-run the same command to continue from here.")
             break
 
 

@@ -14,6 +14,7 @@ import io
 import logging
 import os
 import sys
+import types
 import unittest
 from unittest.mock import patch
 
@@ -102,6 +103,79 @@ class SetupLoggingTest(unittest.TestCase):
         self.assertIn("complete", written)
         self.assertNotIn("\u2588", written)
         self.assertIn("\\u2588", written)
+
+
+class StopTheDownloadTest(unittest.TestCase):
+    """Ctrl+C on a download must stop it without eating what came down.
+
+    The interrupt handler called cancel() with its default argument, and that
+    default deletes the partial file: one keypress cost 30 GB of a 40 GB
+    download, silently, with no way back except starting over.
+    """
+
+    def setUp(self):
+        self.cancelled = []
+        self._orig = (cli.HealthMonitor, cli.ParallelDownloader)
+
+        class FakeTask:
+            url = "http://example.invalid/big.bin"
+            save_path = r"C:\downloads\big.bin"
+            status = "downloading"
+
+        outer = self
+
+        class FakeMonitor:
+            def discover_and_init(self):
+                pass
+
+            def get_usable_links(self):
+                return [types.SimpleNamespace(name="Ethernet 2",
+                                              ip_address="192.168.117.2")]
+
+        class FakeDownloader:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def create_task(self, url, output):
+                return FakeTask()
+
+            def on_progress(self, cb):
+                pass
+
+            def on_complete(self, cb):
+                pass
+
+            def on_error(self, cb):
+                pass
+
+            def run(self, task):
+                pass
+
+            def cancel(self, task, delete_file=True):
+                outer.cancelled.append(delete_file)
+                task.status = "cancelled"
+
+        cli.HealthMonitor = lambda *a, **k: FakeMonitor()
+        cli.ParallelDownloader = FakeDownloader
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        cli.HealthMonitor, cli.ParallelDownloader = self._orig
+
+    def test_ctrl_c_keeps_the_bytes_and_says_where_they_are(self):
+        args = types.SimpleNamespace(url="http://example.invalid/big.bin",
+                                     output=r"C:\downloads\big.bin")
+        out = stream("utf-8")
+        with patch.object(sys, "stdout", out), \
+                patch.object(cli.time, "sleep", side_effect=KeyboardInterrupt):
+            cli.cmd_download(args)         # interrupted on the first wait
+        out.flush()
+        written = out.buffer.getvalue().decode("utf-8")
+
+        self.assertEqual(self.cancelled, [False],
+                         "Ctrl+C deleted the partial file")
+        self.assertIn("big.bin.linkfusion.part", written,
+                      "the download stopped without saying what it kept")
 
 
 if __name__ == "__main__":
