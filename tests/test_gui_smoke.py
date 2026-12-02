@@ -707,6 +707,131 @@ class QueueWorkerTest(unittest.TestCase):
         self.assertIn("server vanished", item.error)
 
 
+class ShutdownWhenDoneTest(unittest.TestCase):
+    """The shut-down box must never fire for a queue somebody stopped.
+
+    Nothing here may reach the machine it runs on: the module function that
+    runs Windows' shutdown command is replaced with a recorder, so a bug in
+    the test cannot power the developer's PC off.
+    """
+
+    def setUp(self):
+        self.downloader = FakeDownloader()
+        self.panel = DownloadPanel(self.downloader, store=scratch_store(self))
+        self.shown = []
+        self.panel._show_status = (
+            lambda message, msecs=8000: self.shown.append(message))
+        self.commands = []
+        real = mw.run_shutdown
+        mw.run_shutdown = lambda *args: self.commands.append(args)
+        self.addCleanup(setattr, mw, "run_shutdown", real)
+
+    def _queue(self, *statuses):
+        """Put items in the panel's queue with the states given."""
+        self.panel._queue_items = [
+            QueueItem(f"https://example.test/{i}.bin", f"{i}.bin")
+            for i in range(len(statuses))
+        ]
+        for item, status in zip(self.panel._queue_items, statuses):
+            item.status = status
+        self.panel._queue_ended_naturally = True
+
+    def _finish(self):
+        self.panel._on_queue_finished("Queue finished: 1/1 completed")
+
+    def test_the_box_is_unticked_and_harmless_on_its_own(self):
+        self.assertFalse(self.panel.shutdown_check.isChecked(),
+                         "the PC would be shut down without being asked")
+        self._queue(QueueItem.FINISHED)
+
+        self._finish()
+
+        self.assertEqual([], self.commands)
+
+    def test_a_finished_queue_asks_windows_to_shut_down(self):
+        self._queue(QueueItem.FINISHED, QueueItem.FINISHED)
+        self.panel.shutdown_check.setChecked(True)
+
+        self._finish()
+
+        self.assertEqual([("/s", "/t", str(mw.SHUTDOWN_GRACE_SECONDS))],
+                         self.commands)
+        self.assertTrue(self.panel._shutdown_pending)
+        self.assertTrue(self.panel.shutdown_check.isChecked(),
+                        "unticking is the way to call it off, so it has to stay ticked")
+        self.assertIn("shut down", " ".join(self.shown).lower())
+
+    def test_a_queue_stopped_by_hand_never_shuts_down(self):
+        self._queue(QueueItem.FINISHED)
+        self.panel.shutdown_check.setChecked(True)
+        self.panel._queue_ended_naturally = False      # Clear Queue, or a close
+
+        self._finish()
+
+        self.assertEqual([], self.commands)
+        self.assertTrue(self.panel.shutdown_check.isChecked(),
+                        "the box should stay ticked for the run that was asked for")
+
+    def test_a_run_that_finished_nothing_leaves_the_pc_on(self):
+        self._queue(QueueItem.FAILED)
+        self.panel.shutdown_check.setChecked(True)
+
+        self._finish()
+
+        self.assertEqual([], self.commands)
+        self.assertIn("leaving the PC on", " ".join(self.shown))
+
+    def test_a_failed_item_does_not_keep_the_pc_awake(self):
+        # The run is over and something came down. Retrying a single failure
+        # beats leaving the machine on all night.
+        self._queue(QueueItem.FINISHED, QueueItem.FAILED)
+        self.panel.shutdown_check.setChecked(True)
+
+        self._finish()
+
+        self.assertEqual([("/s", "/t", str(mw.SHUTDOWN_GRACE_SECONDS))],
+                         self.commands)
+
+    def test_unticking_the_box_cancels_a_shut_down_on_its_way(self):
+        self._queue(QueueItem.FINISHED)
+        self.panel.shutdown_check.setChecked(True)
+        self._finish()
+        self.assertEqual(1, len(self.commands))
+
+        self.panel.shutdown_check.setChecked(False)
+
+        self.assertEqual([("/s", "/t", str(mw.SHUTDOWN_GRACE_SECONDS)), ("/a",)],
+                         self.commands)
+        self.assertFalse(self.panel._shutdown_pending)
+        self.assertIn("cancelled", " ".join(self.shown).lower())
+
+    def test_a_second_finished_queue_asks_again(self):
+        # While it stays ticked it stays armed, which is what the box says.
+        self._queue(QueueItem.FINISHED)
+        self.panel.shutdown_check.setChecked(True)
+        self._finish()
+        self._queue(QueueItem.FINISHED)
+
+        self._finish()
+
+        self.assertEqual(2, len(self.commands))
+
+    def test_a_shut_down_windows_refuses_is_reported(self):
+        def refuse(*args):
+            raise OSError("no shut-down for you")
+
+        mw.run_shutdown = refuse
+        self._queue(QueueItem.FINISHED)
+        self.panel.shutdown_check.setChecked(True)
+
+        self._finish()
+
+        self.assertFalse(self.panel._shutdown_pending)
+        self.assertTrue(self.panel.shutdown_check.isChecked(),
+                        "it should stay armed for the next attempt")
+        self.assertIn("would not accept", " ".join(self.shown))
+
+
 class ConnectionChoiceTest(unittest.TestCase):
     """Which connections a download may bind to, chosen where Start is pressed.
 

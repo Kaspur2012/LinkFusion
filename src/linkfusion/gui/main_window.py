@@ -7,6 +7,7 @@ Shows live interface monitoring, download management, and load balancing control
 
 import sys
 import os
+import subprocess
 import time
 import functools
 import inspect
@@ -47,6 +48,22 @@ TERMINAL_TASK_STATUSES = ("complete", "failed", "cancelled")
 # credits — 5 s covers a link crawling below ~200 KB/s, and is far shorter than
 # a dead socket going unnoticed for the length of a segment.
 LINK_STALL_SECONDS = 5.0
+
+# A shut-down asked for at the end of a queue waits a minute before it happens,
+# so the same command that ends an unattended night can still be called off
+# with "shutdown /a" by somebody who came back to the PC.
+SHUTDOWN_GRACE_SECONDS = 60
+
+
+def run_shutdown(*args: str) -> None:
+    """Run Windows' shutdown command without a console window flashing.
+
+    The shipped build is windowed; a console child spawned from it would pop up
+    a black window on a machine that is, by then, usually being left alone.
+    """
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen(["shutdown", *args], creationflags=flags)
+
 
 LOG_FILENAME = "linkfusion.log"
 LOG_MAX_BYTES = 1 * 1024 * 1024
@@ -588,6 +605,11 @@ class DownloadPanel(QWidget):
         self._generation = 0             # guards against a stale queue worker
         self._cancel_deleted_file = True  # what Cancel did with the partial file
         self._last_error = ""
+        # The shut-down box is honoured only by a queue that ran out of work on
+        # its own; Clear Queue, a close and a restart all mean somebody is at
+        # the PC, which is the opposite situation. Both are per session.
+        self._queue_ended_naturally = False
+        self._shutdown_pending = False
         self._setup_ui()
         self._connect_signals()
         self._restore_queue()
@@ -697,6 +719,21 @@ class DownloadPanel(QWidget):
         
         controls_layout.addStretch()
         layout.addLayout(controls_layout)
+
+        # Unattended runs: the queue is left to finish on its own, and the PC
+        # goes down with it. Unticked every launch — a remembered "shut down
+        # when done" is the kind of setting that powers a machine off under
+        # somebody who has forgotten it is armed.
+        self.shutdown_check = QCheckBox(
+            "Shut down the PC when all downloads finish")
+        self.shutdown_check.setToolTip(
+            "For unattended runs: once every item in the queue has finished, "
+            "Windows shuts down. It waits a minute first, so 'shutdown /a' can "
+            "call it off; a queue you stop yourself never shuts anything down.")
+        shutdown_row = QHBoxLayout()
+        shutdown_row.addWidget(self.shutdown_check)
+        shutdown_row.addStretch()
+        layout.addLayout(shutdown_row)
         
         # Throughput graph
         graph_group = QGroupBox("Live Throughput")
@@ -793,6 +830,10 @@ class DownloadPanel(QWidget):
         self._item_progress.connect(self._on_item_progress)
         self._item_started.connect(self._on_item_started)
         self._queue_finished.connect(self._on_queue_finished)
+
+        # Unticking the box after the queue has ended is how a shut-down that
+        # is already on its way gets called off.
+        self.shutdown_check.toggled.connect(self._on_shutdown_toggled)
         
         # The Interfaces tab has the same switches. The health monitor holds the
         # only copy of that state, so this panel draws from it rather than
@@ -1156,6 +1197,10 @@ class DownloadPanel(QWidget):
             else:
                 items = self._snapshot_items()
                 finished = sum(1 for i in items if i.status == QueueItem.FINISHED)
+                # Read before the emit, on this side of the signal: by the time
+                # the GUI thread handles it, a new run may have cleared the
+                # event, and a stop nobody asked for must not look natural.
+                self._queue_ended_naturally = not self._stop_event.is_set()
                 self._queue_finished.emit(
                     f"Queue finished: {finished}/{len(items)} completed")
     
@@ -1488,6 +1533,75 @@ class DownloadPanel(QWidget):
         self.pause_btn.setText("Pause")
         self._rebuild_queue_table()
         self._show_status(message)
+        self._maybe_shut_down()
+
+    def _maybe_shut_down(self):
+        """Power the PC off once a queue has ended by itself, if that is armed.
+
+        The box is read here rather than when Start was pressed: it is ticked
+        for an unattended run, and may be ticked halfway through one.
+
+        A run that finished nothing leaves the PC on. So does a queue stopped
+        by hand — Clear Queue, closing the window — because that means somebody
+        is at the PC, and a shut-down nobody asked for is the worst possible
+        answer to "I stopped it".
+        """
+        if not self.shutdown_check.isChecked():
+            return
+        if not self._queue_ended_naturally:
+            return
+        items = self._snapshot_items()
+        finished = sum(1 for i in items if i.status == QueueItem.FINISHED)
+        if not finished:
+            self._show_status(
+                "The queue ended without a finished download — leaving the PC on",
+                msecs=15000)
+            return
+        if not self._request_shutdown():
+            self._show_status(
+                "All downloads finished, but Windows would not accept the "
+                "shut-down request — see the log", msecs=15000)
+            return
+        # The box stays ticked on purpose: unticking it is how the shut-down is
+        # called off, and it must be obvious what to untick. Unticking also
+        # disarms it for the next run.
+        self._shutdown_pending = True
+        self._show_status(
+            f"All downloads finished — Windows will shut down in "
+            f"{SHUTDOWN_GRACE_SECONDS} seconds. Untick the box (or run "
+            f"'shutdown /a') to call it off.", msecs=0)
+
+    @safe_slot
+    def _on_shutdown_toggled(self, checked: bool):
+        """Unticking the box after the fact calls off a shut-down on its way."""
+        if checked or not self._shutdown_pending:
+            return
+        self._shutdown_pending = False
+        if self._cancel_shutdown():
+            self._show_status("Shut-down cancelled — the PC stays on")
+        else:
+            self._show_status("Could not call off the shut-down — run "
+                              "'shutdown /a' instead", msecs=15000)
+
+    def _request_shutdown(self) -> bool:
+        """Ask Windows to power off after the grace period."""
+        try:
+            run_shutdown("/s", "/t", str(SHUTDOWN_GRACE_SECONDS))
+            logger.info("Shut-down requested in %s s", SHUTDOWN_GRACE_SECONDS)
+            return True
+        except Exception:
+            logger.exception("Could not ask Windows to shut down")
+            return False
+
+    def _cancel_shutdown(self) -> bool:
+        """Call off a shut-down this program asked for."""
+        try:
+            run_shutdown("/a")
+            logger.info("Pending shut-down cancelled")
+            return True
+        except Exception:
+            logger.exception("Could not cancel the pending shut-down")
+            return False
     
     @safe_slot
     def _on_move_item(self, item: QueueItem, delta: int):

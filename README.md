@@ -13,6 +13,7 @@ A Windows application that combines multiple internet connections for faster agg
 - **Load-Aware Assignment** — The downloader self-balances through the segment queue; the proxy scores each link by measured throughput, latency, and current flow count.
 - **Automatic Failover** — Failed segments are retried and handed off to other links (with a bounded number of hand-offs so a task always terminates); a link that goes down parks its worker and is re-adopted mid-download when it comes back.
 - **Resume Across Restarts** — What a download has already fetched is kept, and so is the list of downloads and the settings. Close the program with something half-done, open it the next day, and the file is still in the queue with its percentage; **Start** continues from the bytes on disk instead of fetching them again.
+- **Shut Down When the Queue Finishes** — Tick *Shut down the PC when all downloads finish* and walk away. When the queue runs out of work, Windows shuts down after a one-minute grace period, so `shutdown /a` — or unticking the box — still calls it off. A queue stopped by hand never shuts anything down, and the box is unticked on every launch.
 
 ## Requirements
 
@@ -54,6 +55,7 @@ The Download Accelerator tab is queue-driven:
 - **Pause/Resume** pauses the *current* download; workers finish the block in flight and wait.
 - **Cancel Current** cancels only the current download — the rest of the queue continues — and asks what to do with the bytes so far: **Keep for later** (the default) leaves the partial file and its progress record so the download can be continued; **Delete now** removes both.
 - Queued items can be reordered (up/down) or removed individually; removing the one that is running asks the same keep-or-delete question. **Clear Queue** stops the current download, empties the queue and forgets the saved list — the half-downloaded files themselves are left alone.
+- **Shut down when done** — the box under the queue buttons does exactly that: leave it ticked for an unattended run and Windows powers off once the queue has no work left. It waits a minute before shutting down, so unticking the box (or `shutdown /a`) still calls it off. **Clear Queue**, closing the window, or a run where nothing finished leaves the PC on, and the box is unticked on every launch.
 
 ### Coming Back After a Restart
 
@@ -187,8 +189,9 @@ python tests\test_resilience.py
 # finished file must still match, byte for byte), a download paused, closed
 # and reopened through the real panel, a connection unticked mid-download
 # (it must take no further segment, and must be put back to work when ticked
-# again), and Add to queue -> Start
-# driven through the real panel (no internet needed)
+# again), Add to queue -> Start driven through the real panel, and a finished
+# queue reaching the shut-down box (the command is recorded, never run)
+# (no internet needed)
 python tests\test_download_e2e.py
 
 # GUI, offscreen (no display, no bound ports): stale interface rows,
@@ -198,7 +201,8 @@ python tests\test_download_e2e.py
 # lead each row of the Download Chunks table (one setting shared with the
 # Interfaces tab, a row for every connection before anything downloads, a
 # released one reading free, and the last live connection not released
-# mid-download), and every button clicked
+# mid-download), the shut-down box (only a queue that ended by itself fires
+# it, and unticking it calls the shut-down off), and every button clicked
 # through its real signal so a mis-wired handler cannot hide. Dialogs are
 # answered by the test: an unstubbed modal blocks forever offscreen
 $env:QT_QPA_PLATFORM='offscreen'; python tests\test_gui_smoke.py
@@ -253,6 +257,7 @@ There are also two in-process GUI smoke scripts for the download queue (`tests\s
 - **Which connection other programs use is still Windows' decision.** The connection ticks decide what the downloader and the proxy bind to, nothing else. If the video is not actually coming over the interface that was unticked — the route table decides that, not this program — freeing it will not stop the buffering.
 - **Releasing a connection frees it between segments.** Whatever is in flight on it is fetched to the end first, so up to one segment (96 MB by default) can still be spent there after the untick. Ticking it back needs no restart; the ticks themselves are not remembered between sessions.
 - **Proxy connections on a dead link are not migrated.** When a link drops, new connections are assigned elsewhere, but an already-established TCP socket stays where it was — the application must reconnect.
+- **The shut-down is Windows' own, one minute late.** The box asks Windows to power off after a minute of grace, which is what leaves room to call it off; a program holding unsaved work can still block the shutdown, and the PC stays on. The box is per session and is never remembered.
 - **`dist\` is generated output, not source.** Rebuild after code changes with `pyinstaller linkfusion.spec`, which produces `dist\LinkFusion\LinkFusion.exe`. An exe built from an older tree keeps behaving like the older code, so check the timestamp before testing a fix.
 
 ## License

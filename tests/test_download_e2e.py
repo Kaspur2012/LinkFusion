@@ -636,6 +636,31 @@ class GuiQueueTest(unittest.TestCase):
         # A single-item queue still reports through the completion dialog.
         self.assertIn("Download Complete", shown)
 
+    def test_a_finished_queue_asks_windows_to_shut_down(self):
+        """The real worker's natural end must reach the shut-down box.
+
+        A tick that only fires on a hand-made call to the finished handler
+        would leave an overnight run with the PC still on in the morning. The
+        command is recorded here, never run.
+        """
+        self._stub_dialogs()
+        commands = []
+        real = mw.run_shutdown
+        mw.run_shutdown = lambda *args: commands.append(args)
+        self.addCleanup(setattr, mw, "run_shutdown", real)
+        self.panel.shutdown_check.setChecked(True)
+        self.panel.url_input.setText(self.server.url)
+        self.panel.output_path.setText(self.save_path)
+
+        self._click("Add to queue")
+        self._click("Start")
+
+        self._wait(lambda: not self.panel._queue_running, "the queue to finish")
+        self.assertEqual(self.panel._queue_items[0].status, QueueItem.FINISHED)
+        self.assertEqual([("/s", "/t", str(mw.SHUTDOWN_GRACE_SECONDS))], commands)
+        self.assertTrue(self.panel._shutdown_pending)
+        self.assertTrue(self.panel.shutdown_check.isChecked())
+
     def _row_status(self, name):
         """Status cell of one connection's row; the name sits behind its box."""
         table = self.panel.chunk_table
