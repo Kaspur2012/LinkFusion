@@ -14,11 +14,15 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
+from unittest import mock  # noqa: E402
+
+import linkfusion.session as session  # noqa: E402
 from linkfusion.session import (  # noqa: E402
     STATE_SUFFIX,
     STATE_VERSION,
@@ -151,6 +155,32 @@ class RecordFileTest(_TempDir):
         self.assertIsNone(DownloadRecord.load_for(self.save_path))
         self.assertFalse(record.write([(0, 99)]))
         self.assertIsNone(DownloadRecord.load_for(self.save_path))
+
+    def test_a_flush_in_flight_at_the_finish_leaves_no_record(self):
+        """The recorder can be mid-write when the last segment lands.
+
+        The retired flag alone does not cover this: it is checked before the
+        rename, so the recorder's rename lands after the discard and a
+        finished download ends with a sidecar beside it.
+        """
+        record = self._record()
+        inside = threading.Event()
+        real = session._atomic_write_json
+
+        def slow(path, payload):
+            inside.set()
+            time.sleep(0.2)
+            real(path, payload)
+
+        with mock.patch.object(session, "_atomic_write_json", slow):
+            writer = threading.Thread(target=lambda: record.write([(0, 49)]))
+            writer.start()
+            self.assertTrue(inside.wait(2.0), "the recorder never reached the write")
+            record.discard()
+            writer.join(5.0)
+
+        self.assertFalse(os.path.exists(state_path_for(self.save_path)),
+                         "a finished download left its progress record behind")
 
     def test_writing_leaves_no_temporary_files(self):
         record = self._record()

@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -141,9 +142,12 @@ class DownloadRecord:
         self.ranges: Ranges = merge_ranges(ranges)
         self.updated = 0.0
         # Set once the progress has been thrown away with the file it
-        # described, so a write already under way cannot bring the record back
-        # beside a partial file that no longer exists.
+        # described. The lock is what makes that mean anything: the periodic
+        # recorder can be mid-write when the last segment lands, and a flag
+        # checked before the rename would let that rename put the record back
+        # beside a finished file.
         self.retired = False
+        self._write_lock = threading.Lock()
 
     # -------------------------------------------------------------- reading
 
@@ -257,32 +261,38 @@ class DownloadRecord:
         ordinary reboot all leave the OS cache intact, which is what a resumed
         download actually reads.
         """
-        if self.retired:
-            return False
-        if ranges is not None:
-            self.ranges = merge_ranges(ranges)
-        path = state_path_for(self.save_path)
-        self.updated = time.time()
-        payload = self.to_dict()
-        if sync:
-            _sync_data(self.save_path)
-        try:
-            _atomic_write_json(path, payload)
-        except OSError as e:
-            logger.warning(f"Could not write download record {path}: {e}")
-            return False
-        return True
+        with self._write_lock:
+            if self.retired:
+                return False
+            if ranges is not None:
+                self.ranges = merge_ranges(ranges)
+            path = state_path_for(self.save_path)
+            self.updated = time.time()
+            payload = self.to_dict()
+            if sync:
+                _sync_data(self.save_path)
+            try:
+                _atomic_write_json(path, payload)
+            except OSError as e:
+                logger.warning(f"Could not write download record {path}: {e}")
+                return False
+            return True
 
     def discard(self):
-        """Forget the progress (the download finished, or its file is gone)."""
-        self.retired = True
-        path = state_path_for(self.save_path)
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            logger.warning(f"Could not remove download record {path}: {e}")
+        """Forget the progress (the download finished, or its file is gone).
+
+        Under the same lock as a write, so a recorder that was already writing
+        when the download finished has its file removed after it, not before.
+        """
+        with self._write_lock:
+            self.retired = True
+            path = state_path_for(self.save_path)
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                logger.warning(f"Could not remove download record {path}: {e}")
 
     # ------------------------------------------------------------ validation
 
