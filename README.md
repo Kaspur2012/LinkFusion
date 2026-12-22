@@ -14,6 +14,7 @@ A Windows application that combines multiple internet connections for faster agg
 - **Automatic Failover** — Failed segments are retried and handed off to other links (with a bounded number of hand-offs so a task always terminates); a link that goes down parks its worker and is re-adopted mid-download when it comes back.
 - **Resume Across Restarts** — What a download has already fetched is kept, and so is the list of downloads and the settings. Close the program with something half-done, open it the next day, and the file is still in the queue with its percentage; **Start** continues from the bytes on disk instead of fetching them again.
 - **Shut Down When the Queue Finishes** — Tick *Shut down the PC when all downloads finish* and walk away. When the queue runs out of work, Windows shuts down after a one-minute grace period, so `shutdown /a` — or unticking the box — still calls it off. A queue stopped by hand never shuts anything down, and the box is unticked on every launch.
+- **BondLink Management** — If the BondLink bond daemon is installed, the 🔗 BondLink tab shows its live status and per-link rates, starts/stops it, edits its link priorities and weights, DNS and MTU, and probes each link's speed to suggest weights. BondLink bonds *all* traffic (Steam, browsers, games) while LinkFusion's downloads keep binding physical NICs directly.
 
 ## Requirements
 
@@ -38,10 +39,11 @@ pip install -r requirements.txt
 python main.py
 ```
 
-The GUI starts the health monitor and the load balancer automatically. The SOCKS5 proxy listens only when the operation mode asks for it — Settings → *SOCKS5 Proxy* or *Both* and then *Apply Settings* — on the port set there (default `127.0.0.1:1080`); the status line on the Settings tab always says whether it is listening. It has three tabs:
+The GUI starts the health monitor and the load balancer automatically. The SOCKS5 proxy listens only when the operation mode asks for it — Settings → *SOCKS5 Proxy* or *Both* and then *Apply Settings* — on the port set there (default `127.0.0.1:1080`); the status line on the Settings tab always says whether it is listening. It has four tabs:
 
 - **📡 Interfaces** — per-interface table (state, latency, packet loss, throughput) with live throughput graphs, and an *Include* checkbox that takes an interface out of rotation. It is the same switch as the box in front of that connection's name in the Download Chunks table, whichever of the two you change.
 - **⬇ Download Accelerator** — URL input, save-path picker, download queue, progress, live speed/ETA, and the *Download Chunks* table: one row per connection, led by the box that keeps it for the downloads or leaves it free, then what it has fetched, its share of the file, its speed, and its status.
+- **🔗 BondLink** — the BondLink daemon's status and controls (see [BondLink Integration](#bondlink-integration) below). Hidden state is never guessed: if BondLink isn't installed, the tab says so and points at its install script.
 - **⚙ Settings** — operation mode (Download Accelerator / SOCKS5 Proxy / Both), proxy port with a *Restart Proxy* button, retries per segment, segment size (1–256 MB, default 96), ping interval, and throughput probe interval. *Apply Settings* applies the mode and port immediately and remembers the values, so the next session starts with them.
 
 Anything the GUI does unexpectedly is written to `%LOCALAPPDATA%\LinkFusion\linkfusion.log` (rotating, 1 MB × 3) — the windowed build has no console, so that file is where a download's retries and any internal error end up. The same folder holds `queue.json` (the download list) and `settings.json`.
@@ -116,6 +118,15 @@ python main.py --test
 
 Configure browsers or applications to use SOCKS5 proxy at `127.0.0.1:1080`. All connections through the proxy are balanced across your available network interfaces based on real-time health metrics.
 
+### BondLink Integration
+
+BondLink is a separate companion daemon (installed from its own `scripts\install.ps1`) that bonds *every* program's traffic (Steam, browsers, games) across your NICs through a local tunnel. LinkFusion manages it from the 🔗 BondLink tab; the two coexist without interfering:
+
+- **Status & on/off.** The tab polls `bondd`'s control API on `127.0.0.1:9331` (token read from `C:\ProgramData\BondLink\control-token`, never logged) and shows connection state, per-link status and rates, and byte totals. **Connect**/**Disconnect** flip the daemon's `enabled` gate; **Start**/**Stop** control the Windows service (UAC retry offered when a non-admin stop/start is denied).
+- **Settings editing.** Link rows are editable: untick a link to set it to `never` (its previous priority is remembered for re-ticking; the last enabled link cannot be unticked), change priority (`always` / `secondary` / `backup` / `never`) and weight. DNS and Advanced (MTU) apply through `PATCH /api/config`. Link/DNS/mode changes apply live to new connections; engine, MTU, relay and kill-switch changes are saved and flagged **restart-required** — a banner shows what is pending, and the daemon keeps serving the old values until you restart it.
+- **Speed probing.** *Probe links* runs `bondctl probe --json` (about 200 MB per link at 170 Mbps combined, up to ~730 MB on faster links, counted against mobile data) and suggests weights from measured parallel speeds. It asks first, is blocked while a download runs, can be cancelled, and applies through the API — never `bondctl --apply`. The relay engine and kill switch stay disabled in the tab until the relay engine is proven on real Windows.
+- **Coexistence.** BondLink's `10.77.0.2` adapter is filtered out of NIC discovery, so downloads never segment through the tunnel; throughput probing defaults to 300 s so it doesn't fight active downloads. On this machine each link has its own default gateway, and source-IP binding was verified to egress directly even with BondLink's `/1` routes installed — see the routing note under Known Limitations.
+
 ## Architecture
 
 ```
@@ -161,7 +172,10 @@ Configure browsers or applications to use SOCKS5 proxy at `127.0.0.1:1080`. All 
 | `session.py` | What survives a restart: byte-range progress records beside the partial file, the saved download list and settings, and the range arithmetic behind them |
 | `balancer.py` | Flow-level load balancer + SOCKS5 proxy server |
 | `cli.py` | Command-line interface (`nics`, `download`, `monitor`, `proxy`) |
+| `bondlink.py` | Client for the BondLink daemon's control API (`127.0.0.1:9331`), service control, and `bondctl probe --json` |
 | `gui/main_window.py` | PyQt6 graphical interface |
+| `gui/bondlink_panel.py` | 🔗 BondLink tab: status, connect/disconnect, service control, settings editing, probing |
+| `gui/safe_slot.py` | `safe_slot` decorator and internal-error reporting shared by the GUI |
 
 ## Testing
 
@@ -210,6 +224,16 @@ $env:QT_QPA_PLATFORM='offscreen'; python tests\test_gui_smoke.py
 # Console output: the progress bar and log lines must render (or degrade to
 # ASCII) on a legacy code page such as cp1252, never raise mid-download
 python tests\test_cli_output.py
+
+# BondLink integration (offline: fake HTTP server, fake service, offscreen):
+# NIC discovery excludes the 10.77.0.x tunnel adapter, the control client
+# handles token rotation and server error messages, the panel drives
+# connect/disconnect, settings patches and probing, and the GUI defaults
+# keep the 300 s throughput probe
+$env:QT_QPA_PLATFORM='offscreen'; python tests\test_bondlink_discovery.py
+$env:QT_QPA_PLATFORM='offscreen'; python tests\test_bondlink_client.py
+$env:QT_QPA_PLATFORM='offscreen'; python tests\test_bondlink_panel.py
+$env:QT_QPA_PLATFORM='offscreen'; python tests\test_bondlink_gui_defaults.py
 ```
 
 There are also two in-process GUI smoke scripts for the download queue (`tests\smoke_queue_gui.py`, `tests\smoke_queue_edges.py`); they build the real window with a scripted downloader and require PyQt6 (set `QT_QPA_PLATFORM=offscreen` to run without a visible window).
@@ -253,12 +277,13 @@ There are also two in-process GUI smoke scripts for the download queue (`tests\s
 - **The SOCKS5 proxy supports `CONNECT` over IPv4 only** (IPv4 and hostname targets; IPv6 is rejected with a reply, and `BIND`/`UDP ASSOCIATE` are not supported).
 - **Resume survives closing the app, a crash, and a reboot — not a power cut in a five-second window.** Progress ranges are flushed every 5 s, on pause, and on close, and both saved files are written atomically, so an interrupted write cannot corrupt them. What is not covered is the gap between a range being recorded and the operating system having written those bytes to the disk: only a hard power loss (or a pulled disk) shortly after a flush can leave a range claimed but not really there. Closing the app, a crash and a normal shutdown all leave the OS cache intact, which is what a resumed download reads.
 - **A partial file is only resumable where it was left.** The progress record is a `<name>.linkfusion.state` file next to the `<name>.linkfusion.part` it describes; renaming or moving one without the other means the download starts over.
-- **Multiple NICs need per-link routing.** Binding a socket to an adapter's source IP does not change the routing decision; each link needs its own default gateway/policy-route setup, otherwise sockets bound to that adapter cannot reach the internet and their segments simply fail over to the links that can.
+- **Multiple NICs need per-link routing.** Binding a socket to an adapter's source IP does not change the routing decision; each link needs its own default gateway/policy-route setup, otherwise sockets bound to that adapter cannot reach the internet and their segments simply fail over to the links that can. Verified exception: on this Windows 10 machine, where each link has its own default gateway, source-IP binding egressed on the bound interface even with BondLink's `/1` routes installed (both NICs carried a segmented download directly, with no tunnel flows for the server) — do not assume that holds on a machine with a single default gateway.
 - **Which connection other programs use is still Windows' decision.** The connection ticks decide what the downloader and the proxy bind to, nothing else. If the video is not actually coming over the interface that was unticked — the route table decides that, not this program — freeing it will not stop the buffering.
 - **Releasing a connection frees it between segments.** Whatever is in flight on it is fetched to the end first, so up to one segment (96 MB by default) can still be spent there after the untick. Ticking it back needs no restart; the ticks themselves are not remembered between sessions.
 - **Proxy connections on a dead link are not migrated.** When a link drops, new connections are assigned elsewhere, but an already-established TCP socket stays where it was — the application must reconnect.
 - **The shut-down is Windows' own, one minute late.** The box asks Windows to power off after a minute of grace, which is what leaves room to call it off; a program holding unsaved work can still block the shutdown, and the PC stays on. The box is per session and is never remembered.
 - **`dist\` is generated output, not source.** Rebuild after code changes with `pyinstaller linkfusion.spec`, which produces `dist\LinkFusion\LinkFusion.exe`. An exe built from an older tree keeps behaving like the older code, so check the timestamp before testing a fix.
+- **The BondLink tab manages the local engine only in practice.** The relay engine, relay address/pin editing, and the kill switch are disabled in the tab until bonding over a real relay and the kill switch are proven on Windows (the relay must run on a different machine — running it here loops through the tunnel's own routes). The daemon also needs IPv6 binding disabled on its primary interface or IPv6-capable apps bypass the IPv4-only tunnel.
 
 ## License
 

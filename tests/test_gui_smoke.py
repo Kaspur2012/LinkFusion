@@ -328,7 +328,9 @@ class SafeSlotTest(unittest.TestCase):
         def slot(value):
             raise TypeError("from inside the body")
 
-        with mock.patch.object(mw, "report_internal_error") as reported:
+        import importlib
+        safe_slot_mod = importlib.import_module("linkfusion.gui.safe_slot")
+        with mock.patch.object(safe_slot_mod, "report_internal_error") as reported:
             self.assertIsNone(slot(1))
         reported.assert_called_once()
 
@@ -1091,7 +1093,9 @@ class SignalWiringTest(unittest.TestCase):
 
     def setUp(self):
         self.guard_hits = []
-        self._patches = [mock.patch.object(mw, "report_internal_error",
+        import importlib
+        safe_slot_mod = importlib.import_module("linkfusion.gui.safe_slot")
+        self._patches = [mock.patch.object(safe_slot_mod, "report_internal_error",
                                            lambda: self.guard_hits.append(1))]
         self._patches[0].start()
         self.downloader = FakeDownloader()

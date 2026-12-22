@@ -143,7 +143,7 @@ class HealthMonitor:
     """
 
     def __init__(self, check_interval: float = 2.0,
-                 throughput_interval: float = 30.0,
+                 throughput_interval: float = 300.0,
                  history_size: int = 20):
         self.check_interval = check_interval
         self.throughput_interval = throughput_interval
@@ -240,6 +240,8 @@ class HealthMonitor:
                     logger.info(f"Interface {name} re-addressed "
                                 f"{self._links[name].ip_address} -> {ip}")
                     self._links[name].ip_address = ip
+                    self._throughput_history[name] = deque(maxlen=self.history_size)
+                    self._links[name].est_throughput = 0.0
                     self.reset_stats(name)
 
             # Remove interfaces that no longer exist
@@ -286,7 +288,7 @@ class HealthMonitor:
     def _monitor_loop(self):
         """Main monitoring loop. Never exits on error — a failed cycle is
         logged, reported through last_error, and the next cycle is attempted."""
-        last_throughput_time = 0.0
+        last_probe: Dict[str, float] = {}
         cycle_count = 0
 
         while self._running:
@@ -303,11 +305,16 @@ class HealthMonitor:
                 self._check_links_concurrent(links)
 
                 # Throughput probes less frequently — dispatched to their own
-                # executor so they never hold up status updates.
+                # executor so they never hold up status updates. Links with
+                # no estimate yet are probed every 30 s until one succeeds
+                # (a link that appears late must not wait the full interval
+                # and score as 1 B/s in the balancer meanwhile).
                 now = time.time()
-                if now - last_throughput_time >= self.throughput_interval:
-                    self._dispatch_throughput_probes(links)
-                    last_throughput_time = now
+                due = self._throughput_due(links, last_probe, now)
+                if due:
+                    self._dispatch_throughput_probes(due)
+                    for link in due:
+                        last_probe[link.name] = now
 
                 # Notify callbacks with snapshot
                 if self._on_update_callbacks:
@@ -431,6 +438,22 @@ class HealthMonitor:
                     link.state = LinkState.DOWN
 
                 link.last_updated = time.time()
+
+    def _throughput_due(self, links: List[LinkStatus], last_probe: Dict[str, float],
+                        now: float) -> List[LinkStatus]:
+        """Usable links whose throughput probe is due at `now`.
+
+        Links with no estimate yet are due every 30 s; measured links
+        wait the full throughput_interval.
+        """
+        due = []
+        for link in links:
+            if not link.is_usable or not link.ip_address:
+                continue
+            interval = min(30.0, self.throughput_interval) if link.est_throughput <= 0 else self.throughput_interval
+            if now - last_probe.get(link.name, 0.0) >= interval:
+                due.append(link)
+        return due
 
     def _dispatch_throughput_probes(self, links: List[LinkStatus]):
         """Queue throughput probes for usable links without waiting for them."""

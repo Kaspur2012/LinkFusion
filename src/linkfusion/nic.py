@@ -44,9 +44,22 @@ def _make_session(nic_ip: str) -> requests.Session:
     return session
 
 
+def _is_bondlink_adapter(name: str, description: str = "", ip: str = "") -> bool:
+    """True for the BondLink tunnel adapter (name "BondLink", 10.77.0.0/24).
+
+    BondLink's Wintun adapter would otherwise appear as a third link
+    that reuses the same physical connections, so discovery drops it
+    everywhere.
+    """
+    haystack = f"{name} {description}".lower()
+    if "bondlink" in haystack:
+        return True
+    return ip.startswith("10.77.0.")
+
+
 class NICDiscovery:
     """Discovers and manages network interfaces on Windows."""
-    
+
     @staticmethod
     def get_interfaces() -> List[Dict]:
         """
@@ -88,9 +101,12 @@ class NICDiscovery:
                 elif addr.family == 26 or addr.family == socket.AF_LINK:
                     mac = addr.address
             
+            if _is_bondlink_adapter(name, "", ipv4_addr):
+                continue
+
             is_up = stats[name].isup if name in stats else False
             speed = stats[name].speed if name in stats else 0
-            
+
             interfaces.append({
                 "name": name,
                 "description": name,
@@ -147,6 +163,10 @@ class NICDiscovery:
             
             for adapter in adapters:
                 idx = adapter.get("InterfaceIndex", 0)
+                if _is_bondlink_adapter(adapter.get("Name", ""),
+                                         adapter.get("InterfaceDescription", ""),
+                                         ip_map.get(idx, "")):
+                    continue
                 interfaces.append({
                     "name": adapter.get("Name", ""),
                     "description": adapter.get("InterfaceDescription", ""),
@@ -171,7 +191,7 @@ class NICDiscovery:
             
             for family, socktype, proto, canonname, sockaddr in addr_info:
                 ip = sockaddr[0]
-                if ip in seen_ips or ip.startswith("127."):
+                if ip in seen_ips or ip.startswith("127.") or _is_bondlink_adapter("", "", ip):
                     continue
                 seen_ips.add(ip)
                 
